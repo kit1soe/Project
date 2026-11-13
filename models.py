@@ -1059,14 +1059,34 @@ class ToroidalGridArchitecture(BaseArchitecture):
         }
 
 
+def _layer_offset(widths: List[int], row: int) -> int:
+    """Номер первого столбца слоя в общей вертикальной сетке."""
+    return (max(widths) - widths[row]) // 2
+
+
+def _downward_columns(widths: List[int], row: int, col: int) -> List[Tuple[int, str]]:
+    """Вертикаль, затем соседние колонки следующего слоя без закольцовывания."""
+    if row >= len(widths) - 1:
+        return []
+    vertical = _layer_offset(widths, row) + col - _layer_offset(widths, row + 1)
+    return [
+        (candidate, direction)
+        for candidate, direction in (
+            (vertical, "прямо вниз"),
+            (vertical - 1, "обход вниз-влево"),
+            (vertical + 1, "обход вниз-вправо"),
+        )
+        if 0 <= candidate < widths[row + 1]
+    ]
+
+
 class PyramidalArchitecture(BaseArchitecture):
     """
     Пирамидальная архитектура НС АЦП.
     Ширина слоев расширяется сверху вниз (W = [4, 5, 6, 7, 8]).
-    Слои закольцованы по горизонтали.
-    Поддерживает переключение между режимами:
-    - return_to_origin=True: нейрон возвращается в свою ячейку (проекцию исходного канала).
-    - return_to_origin=False: нейрон не возвращается (идет вниз при смещении).
+    Заявка идёт вертикально вниз, при неисправности — на соседний узел
+    следующего слоя. Горизонтального закольцовывания нет.
+    Параметр return_to_origin сохранён для совместимости и игнорируется.
     """
     DEFAULT_WIDTHS = [4, 5, 6, 7, 8]
 
@@ -1083,7 +1103,7 @@ class PyramidalArchitecture(BaseArchitecture):
             q_required=q_required,
             total_initial_requests=total_initial_requests,
             single_use=single_use,
-            return_to_origin=return_to_origin,
+            return_to_origin=False,
             generation_ticks=generation_ticks
         )
         self.widths = list(widths or self.DEFAULT_WIDTHS)
@@ -1091,7 +1111,11 @@ class PyramidalArchitecture(BaseArchitecture):
         self.neurons: List[List[Neuron]] = []
         self.reset_topology()
         self._record_snapshot([])
-        self.log_event("SYS", f"Инициализация пирамиды W={self.widths}: {total_initial_requests} заявок, q={q_required}, return_to_origin={return_to_origin}.")
+        self.log_event("SYS", f"Инициализация пирамиды W={self.widths}: {total_initial_requests} заявок, q={q_required}, движение вертикально вниз.")
+
+    def set_return_to_origin(self, val: bool) -> None:
+        """В пирамиде сохраняется вертикальное движение после обхода."""
+        super().set_return_to_origin(False)
 
     @property
     def input_columns_count(self) -> int:
@@ -1106,47 +1130,10 @@ class PyramidalArchitecture(BaseArchitecture):
         self.next_input_idx = 0
 
     def get_candidate_neighbors(self, neuron: Neuron, request: Request) -> List[Tuple[Neuron, str]]:
-        if neuron.row >= self.rows - 1:
-            return []
-        next_row = neuron.row + 1
-        cur_w = self.widths[neuron.row]
-        next_w = self.widths[next_row]
-        cur_c = neuron.col
-
-        center_c = int(round(cur_c * (next_w - 1) / max(1, cur_w - 1)))
-        left_c = (center_c - 1) % next_w
-        right_c = (center_c + 1) % next_w
-
-        n_center = self.neurons[next_row][center_c]
-        n_left = self.neurons[next_row][left_c]
-        n_right = self.neurons[next_row][right_c]
-
-        orig_w = self.widths[0]
-        orig_proj = int(round(request.origin_col * (next_w - 1) / max(1, orig_w - 1)))
-
-        if center_c == orig_proj or not self.return_to_origin:
-            return [
-                (n_center, "по каналу (центр прямо вниз)"),
-                (n_left, "веерное расширение (влево)"),
-                (n_right, "веерное расширение (вправо)")
-            ]
-
-        # Режим с возвратом в исходную ячейку
-        dist_left = (center_c - orig_proj) % next_w
-        dist_right = (orig_proj - center_c) % next_w
-
-        if dist_left < dist_right:
-            return [
-                (n_left, "стягивание к каналу (влево)"),
-                (n_center, "смещение (центр)"),
-                (n_right, "альтернатива (вправо)")
-            ]
-        else:
-            return [
-                (n_right, "стягивание к каналу (вправо)"),
-                (n_center, "смещение (центр)"),
-                (n_left, "альтернатива (влево)")
-            ]
+        return [
+            (self.neurons[neuron.row + 1][col], direction)
+            for col, direction in _downward_columns(self.widths, neuron.row, neuron.col)
+        ]
 
     def get_topology_info(self) -> Dict[str, Any]:
         nodes, edges = [], []
@@ -1154,8 +1141,7 @@ class PyramidalArchitecture(BaseArchitecture):
 
         for r, w in enumerate(self.widths):
             for c in range(w):
-                norm_x = (c + 0.5) / w
-                x = 0.5 + (norm_x - 0.5) * (w / max_w)
+                x = (_layer_offset(self.widths, r) + c + 0.5) / max_w
                 nodes.append({
                     "address": (r, c),
                     "label": f"[{r}, {c}]",
@@ -1167,10 +1153,8 @@ class PyramidalArchitecture(BaseArchitecture):
                 })
 
                 if r < self.rows - 1:
-                    next_w = self.widths[r + 1]
-                    proj_c = int(round(c * (next_w - 1) / max(1, w - 1)))
-                    for offset, kind in [(0, "primary"), (-1, "lateral"), (1, "lateral")]:
-                        nc = (proj_c + offset) % next_w
+                    for nc, direction in _downward_columns(self.widths, r, c):
+                        kind = "primary" if direction == "прямо вниз" else "lateral"
                         edges.append({
                             "from": (r, c),
                             "to": (r + 1, nc),
@@ -1185,7 +1169,7 @@ class PyramidalArchitecture(BaseArchitecture):
             "rows": self.rows,
             "nodes": nodes,
             "edges": edges,
-            "wrap_horizontal": True
+            "wrap_horizontal": False
         }
 
 
@@ -1193,9 +1177,9 @@ class RhomboidArchitecture(BaseArchitecture):
     """
     Ромбовидная архитектура НС АЦП.
     Ширина слоев расширяется от входа к центру, затем сужается к выходу: W = [4, 6, 8, 6, 4].
-    Поддерживает переключение между режимами:
-    - return_to_origin=True: нейрон возвращается в свою ячейку (проекцию исходного канала).
-    - return_to_origin=False: нейрон не возвращается (идет вниз при смещении).
+    Заявка идёт вертикально вниз; обход возможен только через соседний узел
+    следующего слоя, без перехода на противоположный край.
+    Параметр return_to_origin сохранён для совместимости и игнорируется.
     """
     DEFAULT_WIDTHS = [4, 6, 8, 6, 4]
 
@@ -1212,7 +1196,7 @@ class RhomboidArchitecture(BaseArchitecture):
             q_required=q_required,
             total_initial_requests=total_initial_requests,
             single_use=single_use,
-            return_to_origin=return_to_origin,
+            return_to_origin=False,
             generation_ticks=generation_ticks
         )
         self.widths = list(widths or self.DEFAULT_WIDTHS)
@@ -1220,7 +1204,11 @@ class RhomboidArchitecture(BaseArchitecture):
         self.neurons: List[List[Neuron]] = []
         self.reset_topology()
         self._record_snapshot([])
-        self.log_event("SYS", f"Инициализация ромба W={self.widths}: {total_initial_requests} заявок, q={q_required}, return_to_origin={return_to_origin}.")
+        self.log_event("SYS", f"Инициализация ромба W={self.widths}: {total_initial_requests} заявок, q={q_required}, движение вертикально вниз.")
+
+    def set_return_to_origin(self, val: bool) -> None:
+        """В ромбе сохраняется вертикальное движение после обхода."""
+        super().set_return_to_origin(False)
 
     @property
     def input_columns_count(self) -> int:
@@ -1235,46 +1223,10 @@ class RhomboidArchitecture(BaseArchitecture):
         self.next_input_idx = 0
 
     def get_candidate_neighbors(self, neuron: Neuron, request: Request) -> List[Tuple[Neuron, str]]:
-        if neuron.row >= self.rows - 1:
-            return []
-        next_row = neuron.row + 1
-        cur_w = self.widths[neuron.row]
-        next_w = self.widths[next_row]
-        cur_c = neuron.col
-
-        center_c = int(round(cur_c * (next_w - 1) / max(1, cur_w - 1)))
-        left_c = (center_c - 1) % next_w
-        right_c = (center_c + 1) % next_w
-
-        n_center = self.neurons[next_row][center_c]
-        n_left = self.neurons[next_row][left_c]
-        n_right = self.neurons[next_row][right_c]
-
-        orig_w = self.widths[0]
-        orig_proj = int(round(request.origin_col * (next_w - 1) / max(1, orig_w - 1)))
-
-        if center_c == orig_proj or not self.return_to_origin:
-            return [
-                (n_center, "по каналу (центр)"),
-                (n_left, "веерное расширение (влево)"),
-                (n_right, "веерное расширение (вправо)")
-            ]
-
-        dist_left = (center_c - orig_proj) % next_w
-        dist_right = (orig_proj - center_c) % next_w
-
-        if dist_left < dist_right:
-            return [
-                (n_left, "стягивание к каналу (влево)"),
-                (n_center, "смещение (центр)"),
-                (n_right, "альтернатива (вправо)")
-            ]
-        else:
-            return [
-                (n_right, "стягивание к каналу (вправо)"),
-                (n_center, "смещение (центр)"),
-                (n_left, "альтернатива (влево)")
-            ]
+        return [
+            (self.neurons[neuron.row + 1][col], direction)
+            for col, direction in _downward_columns(self.widths, neuron.row, neuron.col)
+        ]
 
     def get_topology_info(self) -> Dict[str, Any]:
         nodes, edges = [], []
@@ -1282,8 +1234,7 @@ class RhomboidArchitecture(BaseArchitecture):
 
         for r, w in enumerate(self.widths):
             for c in range(w):
-                norm_x = (c + 0.5) / w
-                x = 0.5 + (norm_x - 0.5) * (w / max_w)
+                x = (_layer_offset(self.widths, r) + c + 0.5) / max_w
                 nodes.append({
                     "address": (r, c),
                     "label": f"[{r}, {c}]",
@@ -1295,10 +1246,8 @@ class RhomboidArchitecture(BaseArchitecture):
                 })
 
                 if r < self.rows - 1:
-                    next_w = self.widths[r + 1]
-                    proj_c = int(round(c * (next_w - 1) / max(1, w - 1)))
-                    for offset, kind in [(0, "primary"), (-1, "lateral"), (1, "lateral")]:
-                        nc = (proj_c + offset) % next_w
+                    for nc, direction in _downward_columns(self.widths, r, c):
+                        kind = "primary" if direction == "прямо вниз" else "lateral"
                         edges.append({
                             "from": (r, c),
                             "to": (r + 1, nc),
@@ -1311,7 +1260,8 @@ class RhomboidArchitecture(BaseArchitecture):
             "name": f"Ромбовидная архитектура ({'-'.join(map(str, self.widths))})",
             "widths": self.widths,
             "nodes": nodes,
-            "edges": edges
+            "edges": edges,
+            "wrap_horizontal": False,
         }
 
 

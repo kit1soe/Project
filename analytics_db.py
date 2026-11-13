@@ -45,6 +45,19 @@ CREATE TABLE IF NOT EXISTS runs (
     failure_seed INTEGER
 );
 
+-- Сводка эксперимента по образцу куратора. Массивы хранятся как JSON-текст,
+-- поскольку SQLite не имеет типа integer[]. id совпадает с runs.run_id.
+CREATE TABLE IF NOT EXISTS experiments (
+    id INTEGER PRIMARY KEY REFERENCES runs(run_id) ON DELETE CASCADE,
+    architecture_type TEXT NOT NULL,
+    r_width TEXT NOT NULL,
+    number_of_disconnected_input_streams TEXT NOT NULL,
+    number_of_application_completed INTEGER NOT NULL DEFAULT 0,
+    number_of_application_dropped INTEGER NOT NULL DEFAULT 0,
+    number_of_malfunctioning_neurons INTEGER NOT NULL DEFAULT 0,
+    name_file_log TEXT
+);
+
 CREATE TABLE IF NOT EXISTS ticks (
     run_id INTEGER NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
     history_index INTEGER NOT NULL,
@@ -237,6 +250,19 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _layer_widths(topology: dict[str, Any]) -> list[int]:
+    """Количество узлов в каждом слое в порядке сверху вниз."""
+    counts: dict[int, int] = {}
+    for node in topology.get("nodes", []):
+        row = node.get("row")
+        if row is None:
+            row, _ = _address(node.get("address"))
+        if row is not None:
+            index = int(row)
+            counts[index] = counts.get(index, 0) + 1
+    return [counts[row] for row in sorted(counts)]
+
+
 def _connect(path: str | Path) -> sqlite3.Connection:
     connection = sqlite3.connect(Path(path))
     connection.row_factory = sqlite3.Row
@@ -295,6 +321,53 @@ class AnalyticsRecorder:
         self._backfill_legacy_metrics()
         if replace:
             self.clear()
+        else:
+            self._backfill_experiments()
+
+    def _backfill_experiments(self) -> None:
+        """Добавить сводки существующих запусков, не меняя их историю."""
+        runs = self.db.execute(
+            "SELECT run_id,architecture,topology_json FROM runs "
+            "WHERE NOT EXISTS (SELECT 1 FROM experiments WHERE experiments.id=runs.run_id)"
+        ).fetchall()
+        for run in runs:
+            run_id = int(run["run_id"])
+            try:
+                topology = json.loads(run["topology_json"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                topology = {}
+            snapshot = self.db.execute(
+                "SELECT history_index,completed_count,rejected_count FROM ticks "
+                "WHERE run_id=? AND is_current=1 ORDER BY history_index DESC LIMIT 1",
+                (run_id,),
+            ).fetchone()
+            if snapshot:
+                neurons = self.db.execute(
+                    "SELECT row,col,state_code,is_operational,input_stream_enabled FROM neuron_states "
+                    "WHERE run_id=? AND history_index=? ORDER BY row,col",
+                    (run_id, snapshot["history_index"]),
+                ).fetchall()
+                disconnected = [
+                    int(not bool(n["input_stream_enabled"])) for n in neurons if int(n["row"]) == 0
+                ]
+                faulty = sum(
+                    1 for n in neurons if int(n["row"]) != 0 and not bool(n["is_operational"])
+                )
+                completed = int(snapshot["completed_count"] or 0)
+                rejected = int(snapshot["rejected_count"] or 0)
+            else:
+                disconnected, faulty, completed, rejected = [], 0, 0, 0
+            if not disconnected:
+                disconnected = [0 for node in topology.get("nodes", []) if node.get("is_input")]
+            self.db.execute(
+                "INSERT OR IGNORE INTO experiments "
+                "(id,architecture_type,r_width,number_of_disconnected_input_streams,"
+                "number_of_application_completed,number_of_application_dropped,"
+                "number_of_malfunctioning_neurons,name_file_log) VALUES(?,?,?,?,?,?,?,?)",
+                (run_id, topology.get("type") or run["architecture"] or "unknown", _json(_layer_widths(topology)),
+                 _json(disconnected), completed, rejected, faulty, None),
+            )
+        self.db.commit()
 
     def _backfill_legacy_metrics(self) -> None:
         """Fill derived tables for runs written by the previous recorder version."""
@@ -394,7 +467,7 @@ class AnalyticsRecorder:
     def clear(self) -> None:
         """Remove recorded data while keeping the schema."""
         for table in (
-            "run_metrics", "request_metrics", "fault_events", "actions",
+            "experiments", "run_metrics", "request_metrics", "fault_events", "actions",
             "topology_edges", "topology_nodes", "neuron_states", "requests",
             "events", "ticks", "runs"
         ):
@@ -693,9 +766,59 @@ class AnalyticsRecorder:
                 """,
                 (self.run_id, history_index, current_tick, action_type, _json(payload or {}), _now()),
             )
-        if getattr(architecture, "is_finished", lambda: False)():
+        finished = bool(getattr(architecture, "is_finished", lambda: False)())
+        log_name = self._write_experiment_log(architecture) if finished else None
+        self._refresh_experiment(architecture, snapshot, log_name)
+        if finished:
             self.db.execute("UPDATE runs SET finished_at=? WHERE run_id=?", (_now(), self.run_id))
         self.db.commit()
+
+    def _write_experiment_log(self, architecture: Any) -> str:
+        """Сохранить журнал завершённого запуска и вернуть путь относительно БД."""
+        relative_path = Path("logs") / f"run_{self.run_id}_events.csv"
+        path = self.db_path.parent / relative_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("w", newline="", encoding="utf-8-sig") as handle:
+            writer = csv.DictWriter(handle, fieldnames=["tick", "type", "msg"])
+            writer.writeheader()
+            for event in getattr(architecture, "logs", []):
+                if int(event.get("tick", 0)) <= int(getattr(architecture, "current_tick", 0)):
+                    writer.writerow({key: event.get(key, "") for key in ("tick", "type", "msg")})
+        return relative_path.as_posix()
+
+    def _refresh_experiment(self, architecture: Any, snapshot: Any, log_name: Optional[str]) -> None:
+        topology = _plain(architecture.get_topology_info())
+        neurons = architecture.all_neurons()
+        input_neurons = sorted((n for n in neurons if n.row == 0), key=lambda n: n.col)
+        disconnected = [int(not n.input_stream_enabled) for n in input_neurons]
+        faulty = sum(1 for n in neurons if n.row != 0 and not n.is_operational)
+        self.db.execute(
+            """
+            INSERT INTO experiments(
+                id,architecture_type,r_width,number_of_disconnected_input_streams,
+                number_of_application_completed,number_of_application_dropped,
+                number_of_malfunctioning_neurons,name_file_log
+            ) VALUES(?,?,?,?,?,?,?,?)
+            ON CONFLICT(id) DO UPDATE SET
+                architecture_type=excluded.architecture_type,
+                r_width=excluded.r_width,
+                number_of_disconnected_input_streams=excluded.number_of_disconnected_input_streams,
+                number_of_application_completed=excluded.number_of_application_completed,
+                number_of_application_dropped=excluded.number_of_application_dropped,
+                number_of_malfunctioning_neurons=excluded.number_of_malfunctioning_neurons,
+                name_file_log=excluded.name_file_log
+            """,
+            (
+                self.run_id,
+                topology.get("type") or type(architecture).__name__,
+                _json(_layer_widths(topology)),
+                _json(disconnected),
+                int(getattr(snapshot, "completed_count", 0)),
+                int(getattr(snapshot, "rejected_count", 0)),
+                faulty,
+                log_name,
+            ),
+        )
 
     def _refresh_request_metrics(self, snapshot: Any, history_index: int) -> None:
         """Materialize per-request timing, routing and fault exposure metrics."""
@@ -889,6 +1012,10 @@ class AnalyticsRecorder:
             """
         ).fetchall()
         return [dict(row) for row in rows]
+
+    def list_experiments(self) -> list[dict[str, Any]]:
+        """Сводная таблица экспериментов по образцу куратора."""
+        return [dict(row) for row in self.db.execute("SELECT * FROM experiments ORDER BY id DESC").fetchall()]
 
     def get_tick_metrics(self, run_id: Optional[int] = None) -> list[dict[str, Any]]:
         run_id = run_id or self.run_id

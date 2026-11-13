@@ -530,10 +530,20 @@ class AnalyticsPanel(QWidget):
         self.archive_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.archive_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.archive_table.horizontalHeader().setStretchLastSection(True)
+        self.experiments_table = QTableWidget(0, 8)
+        self.experiments_table.setHorizontalHeaderLabels([
+            "ID", "Архитектура", "Ширины слоёв", "Отключённые входы",
+            "Завершено", "Отказано", "Неисправно", "Файл лога",
+        ])
+        self.experiments_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.experiments_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.experiments_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.experiments_table.horizontalHeader().setStretchLastSection(True)
         self.tabs.addTab(self.metrics_chart, "Метрики по тактам")
         self.tabs.addTab(self.events_chart, "События")
         self.tabs.addTab(self.heatmap, "Нейроны")
         self.tabs.addTab(self.archive_table, "Архив экспериментов")
+        self.tabs.addTab(self.experiments_table, "Таблица экспериментов")
         layout.addWidget(self.tabs, 1)
 
         self.lbl_status = QLabel()
@@ -591,6 +601,7 @@ class AnalyticsPanel(QWidget):
         self.events_chart.set_data(self.recorder.get_event_counts(run_id))
         self.heatmap.set_data(self.recorder.get_neuron_heatmap(run_id))
         self._refresh_archive(runs)
+        self._refresh_experiments(self.recorder.list_experiments())
         self.lbl_status.setText(f"Архив содержит {len(runs)} запусков; данные загружены из SQLite")
 
     def _refresh_archive(self, runs: List[Dict[str, Any]]) -> None:
@@ -610,6 +621,20 @@ class AnalyticsPanel(QWidget):
             ]
             for column, value in enumerate(values):
                 self.archive_table.setItem(row_index, column, QTableWidgetItem(str(value)))
+
+    def _refresh_experiments(self, experiments: List[Dict[str, Any]]) -> None:
+        self.experiments_table.setRowCount(len(experiments))
+        fields = (
+            "id", "architecture_type", "r_width", "number_of_disconnected_input_streams",
+            "number_of_application_completed", "number_of_application_dropped",
+            "number_of_malfunctioning_neurons", "name_file_log",
+        )
+        for row_index, experiment in enumerate(experiments):
+            for column, field in enumerate(fields):
+                value = experiment.get(field)
+                self.experiments_table.setItem(
+                    row_index, column, QTableWidgetItem("—" if value is None else str(value))
+                )
 
     def _export_csv(self) -> None:
         run_id = self._selected_run_id()
@@ -637,7 +662,6 @@ class MainWindow(QMainWindow):
         self.q_required: int = 4
         self.total_requests: int = 6
         self.return_to_origin: bool = True
-        self._selected_topology: str = "torus"
 
         # Базовая архитектура по умолчанию: Тороидальная матрица 6x6
         self.arch: BaseArchitecture = ToroidalGridArchitecture(
@@ -1010,8 +1034,12 @@ class MainWindow(QMainWindow):
 
     def _on_routing_mode_changed(self, index: int) -> None:
         """Переключение режима маршрутизации (возврат в ячейку / идти вниз при смещении)."""
-        self.return_to_origin = bool(self.combo_mode.currentData())
-        self.ctrl.set_return_to_origin(self.return_to_origin)
+        self.ctrl.set_return_to_origin(bool(self.combo_mode.currentData()))
+        self.return_to_origin = self.arch.return_to_origin
+        if bool(self.combo_mode.currentData()) != self.return_to_origin:
+            self.combo_mode.blockSignals(True)
+            self.combo_mode.setCurrentIndex(self.combo_mode.findData(self.return_to_origin))
+            self.combo_mode.blockSignals(False)
         self.analytics.record_action(
             self.arch,
             "routing_mode",
@@ -1024,12 +1052,15 @@ class MainWindow(QMainWindow):
         key = self.combo_topo.currentData()
         self.ctrl.pause()
 
-        if key != self._selected_topology and key in ("pyramid", "rhombus"):
+        if key in ("pyramid", "rhombus"):
             self.return_to_origin = False
             self.combo_mode.blockSignals(True)
             self.combo_mode.setCurrentIndex(self.combo_mode.findData(False))
             self.combo_mode.blockSignals(False)
-        self._selected_topology = key
+            self.combo_mode.setToolTip("В этой архитектуре после обхода заявка продолжает движение вертикально вниз")
+        else:
+            self.combo_mode.setToolTip("")
+        self.combo_mode.setEnabled(key not in ("pyramid", "rhombus"))
         # В пирамиде и ромбе пять последовательных слоёв, поэтому q=6 при
         # движении только вниз заведомо не может построить измерительный тракт.
         self.spin_q.blockSignals(True)

@@ -13,6 +13,7 @@
 """
 
 import os
+import json
 import sqlite3
 import sys
 import unittest
@@ -78,12 +79,48 @@ class TestSimulation(unittest.TestCase):
     def test_pyramid_and_rhombus_connections_only_lead_down(self):
         for architecture in (PyramidalArchitecture(), RhomboidArchitecture()):
             self.assertFalse(architecture.return_to_origin)
-            for edge in architecture.get_topology_info()["edges"]:
+            topology = architecture.get_topology_info()
+            positions = {tuple(node["address"]): node["x"] for node in topology["nodes"]}
+            self.assertFalse(topology["wrap_horizontal"])
+            for edge in topology["edges"]:
                 self.assertEqual(edge["to"][0], edge["from"][0] + 1)
+                self.assertLessEqual(abs(positions[edge["to"]] - positions[edge["from"]]), 1 / max(architecture.widths) + 1e-9)
             for neuron in architecture.all_neurons():
                 request = Request(1, q_required=4, input_neuron_index=(0, 0))
                 for neighbor, _ in architecture.get_candidate_neighbors(neuron, request):
                     self.assertEqual(neighbor.row, neuron.row + 1)
+
+    def test_layered_paths_stay_vertical_after_local_bypass(self):
+        for architecture_type in (PyramidalArchitecture, RhomboidArchitecture):
+            for input_col in (0, 3):
+                arch = architecture_type(q_required=4, total_initial_requests=1)
+                arch.input_cursor = input_col
+                arch.step_forward()
+                req = arch.all_requests[0]
+                positions = {tuple(node["address"]): node["x"] for node in arch.get_topology_info()["nodes"]}
+                first = arch.get_neuron(req.path[-1])
+                straight, _ = arch.get_candidate_neighbors(first, req)[0]
+                self.assertAlmostEqual(positions[first.address], positions[straight.address])
+                arch.toggle_neuron_fault(*straight.address)
+                arch.step_forward()
+                moved = req.path[-1]
+                self.assertAlmostEqual(abs(positions[moved] - positions[first.address]), 1 / max(arch.widths))
+                arch.step_forward()
+                self.assertAlmostEqual(positions[req.path[-1]], positions[moved])
+
+    def test_layered_unobstructed_requests_are_geometrically_vertical(self):
+        for architecture_type in (PyramidalArchitecture, RhomboidArchitecture):
+            for input_col in range(4):
+                arch = architecture_type(q_required=5, total_initial_requests=1)
+                arch.input_cursor = input_col
+                for _ in range(5):
+                    arch.step_forward()
+                request = arch.all_requests[0]
+                positions = {tuple(node["address"]): node["x"] for node in arch.get_topology_info()["nodes"]}
+                self.assertEqual(len(request.path), 5)
+                self.assertTrue(request.is_pipeline_built())
+                for address in request.path:
+                    self.assertAlmostEqual(positions[address], positions[request.path[0]])
 
     def test_disabled_inputs_do_not_cause_rejected_requests(self):
         arch = ToroidalGridArchitecture(rows=3, cols=2, q_required=2, total_initial_requests=3)
@@ -185,6 +222,41 @@ class TestSimulation(unittest.TestCase):
             self.assertTrue(summary["random_q_enabled"])
             self.assertEqual(summary["random_q_seed"], 23)
             self.assertEqual(tuple(state), (0, 1))
+
+    def test_curator_experiment_summary_and_log(self):
+        with TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "analytics.sqlite"
+            arch = ToroidalGridArchitecture(rows=3, cols=3, q_required=2, total_initial_requests=3)
+            arch.toggle_neuron_fault(0, 1)
+            arch.toggle_neuron_fault(1, 0)
+            with AnalyticsRecorder(db_path) as recorder:
+                run_id = recorder.start_run(arch)
+                while not arch.is_finished():
+                    arch.step_forward()
+                    recorder.record_snapshot(arch)
+                row = recorder.db.execute("SELECT * FROM experiments WHERE id=?", (run_id,)).fetchone()
+                self.assertEqual(row["architecture_type"], "toroidal_grid")
+                self.assertEqual(json.loads(row["r_width"]), [3, 3, 3])
+                self.assertEqual(json.loads(row["number_of_disconnected_input_streams"]), [0, 1, 0])
+                self.assertEqual(row["number_of_application_completed"], arch.completed_count)
+                self.assertEqual(row["number_of_application_dropped"], arch.rejected_count)
+                self.assertEqual(row["number_of_malfunctioning_neurons"], 1)
+                log_path = db_path.parent / row["name_file_log"]
+                self.assertTrue(log_path.is_file())
+                self.assertIn("INPUT", log_path.read_text(encoding="utf-8-sig"))
+
+            # Старые архивы получают сводку из уже сохранённого снимка.
+            db = sqlite3.connect(db_path)
+            try:
+                db.execute("DROP TABLE experiments")
+                db.commit()
+            finally:
+                db.close()
+            with AnalyticsRecorder(db_path) as recorder:
+                row = recorder.db.execute("SELECT * FROM experiments WHERE id=?", (run_id,)).fetchone()
+                self.assertEqual(json.loads(row["r_width"]), [3, 3, 3])
+                self.assertEqual(json.loads(row["number_of_disconnected_input_streams"]), [0, 1, 0])
+                self.assertEqual(row["number_of_malfunctioning_neurons"], 1)
 
     def test_existing_analytics_database_gains_input_and_q_columns(self):
         with TemporaryDirectory() as tmp:
@@ -628,6 +700,7 @@ class TestSimulation(unittest.TestCase):
         win.combo_topo.setCurrentIndex(1)
         self.assertEqual(win.ctrl.architecture.get_topology_info()["type"], "pyramidal")
         self.assertFalse(win.ctrl.architecture.return_to_origin)
+        self.assertFalse(win.combo_mode.isEnabled())
         self.assertEqual(win.spin_q.maximum(), 5)
         win.ctrl.step_forward()
 
@@ -681,6 +754,7 @@ class TestSimulation(unittest.TestCase):
         win.combo_topo.setCurrentIndex(0)
         self.assertEqual(win.combo_topo.itemText(0), "Тороидальная матрица 6x6")
         self.assertEqual(win.ctrl.architecture.get_topology_info()["type"], "toroidal_grid")
+        self.assertTrue(win.combo_mode.isEnabled())
         self.assertEqual(win.ctrl.architecture.cols, 6)
         win.ctrl.step_forward()
         self.assertFalse(hasattr(win, "combo_arrival_mode"))
@@ -689,6 +763,11 @@ class TestSimulation(unittest.TestCase):
         win.canvas.buttons[(0, 0)].click()
         self.assertFalse(win.ctrl.architecture.get_neuron((0, 0)).input_stream_enabled)
         self.assertIn("отключён", win.canvas.buttons[(0, 0)].toolTip())
+        self.assertEqual(win.analytics_panel.experiments_table.columnCount(), 8)
+        self.assertEqual(
+            win.analytics_panel.experiments_table.item(0, 3).text(),
+            "[1,0,0,0,0,0]",
+        )
 
     def test_analytics_recorder_persists_detailed_state(self):
         """SQLite stores run metadata, snapshots, events and every neuron state."""
@@ -963,7 +1042,7 @@ class TestSimulation(unittest.TestCase):
         Проверка класса пирамидальной архитектуры (W=[4, 5, 6, 7, 8]):
         - Проверка топологии и количества узлов: 4+5+6+7+8 = 30 узлов.
         - Проверка построения конвейера заявок.
-        - Проверка переключения режима маршрутизации (возврат vs прямой спуск).
+        - Проверка вертикального положения при движении по слоям.
         """
         pyramid = PyramidalArchitecture(q_required=4, total_initial_requests=1, return_to_origin=True)
         self.assertEqual(len(pyramid.all_neurons()), 30)
@@ -977,31 +1056,31 @@ class TestSimulation(unittest.TestCase):
         req = pyramid.all_requests[0]
         self.assertEqual(req.path[-1], (0, 0))
         ctrl.step_forward()  # Слой 1: (1, 0)
-        self.assertEqual(req.path[-1], (1, 0))
+        self.assertEqual(req.path[-1], (1, 1))
         ctrl.step_forward()  # Слой 2: (2, 0)
-        self.assertEqual(req.path[-1], (2, 0))
+        self.assertEqual(req.path[-1], (2, 1))
         ctrl.step_forward()  # Слой 3: (3, 0)
-        self.assertEqual(req.path[-1], (3, 0))
+        self.assertEqual(req.path[-1], (3, 2))
         self.assertTrue(req.is_pipeline_built())
 
         # Режим без возврата в пирамиде
         pyramid_no_ret = PyramidalArchitecture(q_required=4, total_initial_requests=1, return_to_origin=False)
-        pyramid_no_ret.toggle_neuron_fault(1, 0)
+        pyramid_no_ret.toggle_neuron_fault(1, 1)
         ctrl2 = SimulationController(pyramid_no_ret)
         ctrl2.step_forward()  # (0, 0)
-        ctrl2.step_forward()  # (1, 0) сбой -> смещение вправо (1, 1) или влево (1, 4)
+        ctrl2.step_forward()  # Неисправность под входом -> соседний узел.
         c_layer1 = pyramid_no_ret.all_requests[0].path[-1][1]
-        self.assertNotEqual(c_layer1, 0)
+        self.assertNotEqual(c_layer1, 1)
         ctrl2.step_forward()  # Слой 2: идет прямо вниз по проекции текущего смещения
         c_layer2 = pyramid_no_ret.all_requests[0].path[-1][1]
-        expected_center = int(round(c_layer1 * (6 - 1) / max(1, 5 - 1)))
-        self.assertEqual(c_layer2, expected_center)
+        positions = {tuple(node["address"]): node["x"] for node in pyramid_no_ret.get_topology_info()["nodes"]}
+        self.assertAlmostEqual(positions[(1, c_layer1)], positions[(2, c_layer2)])
 
     def test_rhomboid_architecture_modes(self):
-        """Проверка переключения режимов маршрутизации в ромбовидной архитектуре."""
+        """Ромб сохраняет вертикальное движение независимо от старого параметра."""
         rhombus_ret = RhomboidArchitecture(q_required=4, total_initial_requests=1, return_to_origin=True)
-        self.assertTrue(rhombus_ret.return_to_origin)
-        rhombus_ret.set_return_to_origin(False)
+        self.assertFalse(rhombus_ret.return_to_origin)
+        rhombus_ret.set_return_to_origin(True)
         self.assertFalse(rhombus_ret.return_to_origin)
 
         # Прогон симуляции ромба в режиме без возврата
