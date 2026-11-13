@@ -236,18 +236,6 @@ class TopologyCanvasWidget(QWidget):
                 btn.setFixedSize(btn_w, btn_h)
                 btn.move(px - btn_w // 2, py - btn_h // 2)
 
-    def _draw_connection(self, painter: QPainter, p1: QPoint, p2: QPoint, wrap: bool = False) -> None:
-        if not wrap:
-            painter.drawLine(p1, p2)
-            return
-
-        # Две части линии показывают выход за край и вход с противоположной стороны.
-        mid_y = (p1.y() + p2.y()) // 2
-        left, right = 8, self.width() - 8
-        exit_x, entry_x = (left, right) if p1.x() < p2.x() else (right, left)
-        painter.drawLine(p1, QPoint(exit_x, mid_y))
-        painter.drawLine(QPoint(entry_x, mid_y), p2)
-
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
@@ -276,9 +264,11 @@ class TopologyCanvasWidget(QWidget):
             if not p1 or not p2:
                 continue
 
-            # Пропуск тороидальных связей через весь экран, если они портят читаемость
-            wrap = edge.get("wrap", False)
-            if not wrap and (abs(p1.x() - p2.x()) > self.width() * 0.7 or abs(p1.y() - p2.y()) > self.height() * 0.7):
+            # Связи через край рисуются между узлами, даже если пересекают весь граф.
+            if not edge.get("wrap", False) and (
+                abs(p1.x() - p2.x()) > self.width() * 0.7
+                or abs(p1.y() - p2.y()) > self.height() * 0.7
+            ):
                 continue
 
             kind = edge.get("type", "primary")
@@ -294,10 +284,9 @@ class TopologyCanvasWidget(QWidget):
                 pen = QPen(color, 1.2, Qt.DashLine)
 
             painter.setPen(pen)
-            self._draw_connection(painter, p1, p2, wrap)
+            painter.drawLine(p1, p2)
 
         # 3. Отрисовка активных траекторий заявок
-        wrapped_edges = {(edge["from"], edge["to"]) for edge in self.edges_data if edge.get("wrap")}
         for req in self.ctrl.arch.all_requests:
             if req.status == RequestStatus.IN_PROGRESS and len(req.path) > 1:
                 glow_pen = QPen(QColor(req.color), 3.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
@@ -306,7 +295,7 @@ class TopologyCanvasWidget(QWidget):
                     p1 = self.node_positions.get(source)
                     p2 = self.node_positions.get(target)
                     if p1 and p2:
-                        self._draw_connection(painter, p1, p2, (source, target) in wrapped_edges)
+                        painter.drawLine(p1, p2)
 
     def refresh_views(self) -> None:
         """Обновление состояний всех узлов из текущего снимка истории."""
