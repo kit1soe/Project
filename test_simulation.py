@@ -15,6 +15,7 @@
 import os
 import json
 import sqlite3
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -727,6 +728,7 @@ class TestSimulation(unittest.TestCase):
         - Выполнение шагов симуляции и перерисовка канваса без ошибок.
         """
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from unittest.mock import patch
         from PySide6.QtWidgets import QApplication
         from gui import MainWindow
 
@@ -734,7 +736,16 @@ class TestSimulation(unittest.TestCase):
         if not app:
             app = QApplication(sys.argv)
 
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        recorder_patch = patch(
+            "gui.AnalyticsRecorder",
+            side_effect=lambda *_args, **kwargs: AnalyticsRecorder(Path(tmp.name) / "analytics.sqlite", **kwargs),
+        )
+        recorder_patch.start()
+        self.addCleanup(recorder_patch.stop)
         win = MainWindow()
+        self.addCleanup(win.close)
         self.assertIsNotNone(win)
         self.assertEqual(win.combo_topo.count(), 9)
 
@@ -810,6 +821,93 @@ class TestSimulation(unittest.TestCase):
             win.analytics_panel.experiments_table.item(0, 3).text(),
             "[1,0,0,0,0,0]",
         )
+
+    def test_gui_returns_from_large_analytics_archive_during_simulation(self):
+        """Таблица архива не должна блокировать переход при идущей симуляции."""
+        with TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "analytics.sqlite"
+            with AnalyticsRecorder(db_path) as recorder:
+                recorder.db.executemany(
+                    "INSERT INTO runs (run_id, created_at, architecture, topology_json) VALUES (?, '2026', 'torus', '{}')",
+                    ((run_id,) for run_id in range(1, 401)),
+                )
+                recorder.db.executemany(
+                    "INSERT INTO experiments (id, architecture_type, r_width, number_of_disconnected_input_streams) "
+                    "VALUES (?, 'torus', '[6,6,6,6,6,6]', '[0,0,0,0,0,0]')",
+                    ((run_id,) for run_id in range(1, 401)),
+                )
+                recorder.db.commit()
+
+            script = r'''
+import sys
+import traceback
+from pathlib import Path
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication, QTabWidget
+import gui
+
+db_path = Path(sys.argv[1])
+recorder_type = gui.AnalyticsRecorder
+gui.AnalyticsRecorder = lambda *args, **kwargs: recorder_type(db_path, **kwargs)
+app = QApplication([])
+win = gui.MainWindow()
+win.show()
+outer = next(tab for tab in win.findChildren(QTabWidget) if tab.indexOf(win.analytics_panel) >= 0)
+
+def start():
+    try:
+        outer.setCurrentWidget(win.analytics_panel)
+        win.analytics_panel.tabs.setCurrentWidget(win.analytics_panel.archive_table)
+        win.ctrl.set_speed(50)
+        win.ctrl.play()
+        win.ctrl.step_forward()
+        QTimer.singleShot(80, show_experiments)
+        QTimer.singleShot(180, lambda: outer.setCurrentIndex(0))
+        QTimer.singleShot(450, finish)
+    except Exception:
+        traceback.print_exc()
+        app.exit(2)
+
+def show_experiments():
+    try:
+        win.analytics_panel.tabs.setCurrentWidget(win.analytics_panel.experiments_table)
+        win.ctrl.step_forward()
+    except Exception:
+        traceback.print_exc()
+        app.exit(2)
+
+def finish():
+    try:
+        assert outer.currentIndex() == 0
+        assert win.ctrl.current_tick > 0
+        assert win.analytics_panel.archive_table.rowCount() == 401
+        assert int(win.analytics_panel.archive_table.item(0, 3).text()) == win.arch.total_generated
+        assert win.analytics_panel.experiments_table.rowCount() == 401
+        assert int(win.analytics_panel.experiments_table.item(0, 4).text()) == win.arch.completed_count
+        assert int(win.analytics_panel.experiments_table.item(0, 5).text()) == win.arch.rejected_count
+    except Exception:
+        traceback.print_exc()
+        app.exit(3)
+        return
+    win.close()
+    app.quit()
+
+QTimer.singleShot(0, start)
+sys.exit(app.exec())
+'''
+            environment = os.environ.copy()
+            environment["QT_QPA_PLATFORM"] = "offscreen"
+            result = subprocess.run(
+                [sys.executable, "-X", "faulthandler", "-c", script, str(db_path)],
+                cwd=Path(__file__).resolve().parent,
+                env=environment,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_analytics_recorder_persists_detailed_state(self):
         """SQLite stores run metadata, snapshots, events and every neuron state."""

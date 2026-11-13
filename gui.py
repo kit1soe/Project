@@ -487,6 +487,8 @@ class AnalyticsPanel(QWidget):
     def __init__(self, recorder: AnalyticsRecorder, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.recorder = recorder
+        self._archive_rows: Optional[List[Tuple[str, ...]]] = None
+        self._experiment_rows: Optional[List[Tuple[str, ...]]] = None
         self._init_ui()
 
     def _init_ui(self) -> None:
@@ -609,8 +611,8 @@ class AnalyticsPanel(QWidget):
         self.lbl_status.setText(f"Архив содержит {len(runs)} запусков; данные загружены из SQLite")
 
     def _refresh_archive(self, runs: List[Dict[str, Any]]) -> None:
-        self.archive_table.setRowCount(len(runs))
-        for row_index, run in enumerate(runs):
+        rows = []
+        for run in runs:
             values = [
                 run.get("run_id"),
                 run.get("experiment_name") or run.get("architecture"),
@@ -623,22 +625,44 @@ class AnalyticsPanel(QWidget):
                 run.get("p95_duration_ticks") if run.get("p95_duration_ticks") is not None else "—",
                 run.get("unique_faulty_neurons") or 0,
             ]
-            for column, value in enumerate(values):
-                self.archive_table.setItem(row_index, column, QTableWidgetItem(str(value)))
+            rows.append(tuple(str(value) for value in values))
+        if rows != self._archive_rows:
+            self._update_table(self.archive_table, rows)
+            self._archive_rows = rows
 
     def _refresh_experiments(self, experiments: List[Dict[str, Any]]) -> None:
-        self.experiments_table.setRowCount(len(experiments))
         fields = (
             "id", "architecture_type", "r_width", "number_of_disconnected_input_streams",
             "number_of_application_completed", "number_of_application_dropped",
             "number_of_malfunctioning_neurons", "name_file_log",
         )
-        for row_index, experiment in enumerate(experiments):
-            for column, field in enumerate(fields):
-                value = experiment.get(field)
-                self.experiments_table.setItem(
-                    row_index, column, QTableWidgetItem("—" if value is None else str(value))
-                )
+        rows = [
+            tuple("—" if experiment.get(field) is None else str(experiment[field]) for field in fields)
+            for experiment in experiments
+        ]
+        if rows != self._experiment_rows:
+            self._update_table(self.experiments_table, rows)
+            self._experiment_rows = rows
+
+    @staticmethod
+    def _update_table(table: QTableWidget, rows: List[Tuple[str, ...]]) -> None:
+        """Обновить изменённые ячейки без пересчёта ширины после каждой из них."""
+        header = table.horizontalHeader()
+        updates_enabled = table.updatesEnabled()
+        table.setUpdatesEnabled(False)
+        header.setSectionResizeMode(QHeaderView.Fixed)
+        try:
+            table.setRowCount(len(rows))
+            for row_index, values in enumerate(rows):
+                for column, value in enumerate(values):
+                    item = table.item(row_index, column)
+                    if item is None:
+                        table.setItem(row_index, column, QTableWidgetItem(value))
+                    elif item.text() != value:
+                        item.setText(value)
+        finally:
+            header.setSectionResizeMode(QHeaderView.ResizeToContents)
+            table.setUpdatesEnabled(updates_enabled)
 
     def _export_csv(self) -> None:
         run_id = self._selected_run_id()
