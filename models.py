@@ -36,7 +36,7 @@ RAY_COLORS = [
 class NeuronState(Enum):
     FREE = "Свободен"
     BUSY = "Занят"
-    FAULTY = "Сбой"
+    FAULTY = "Неисправен"
     EXHAUSTED = "Завершен"
 
 
@@ -158,6 +158,9 @@ class Neuron:
         self.address: Tuple[int, int] = (row, col)
         self.is_operational: bool = True
         self.pending_fault: bool = False
+        # На входном нейроне выключается только источник заявок. Сам нейрон
+        # остаётся исправным и завершает уже принятую заявку.
+        self.input_stream_enabled: bool = True
         self.state: NeuronState = NeuronState.FREE
         self.remaining_time: int = 0
         self.current_request: Optional[Request] = None
@@ -169,7 +172,7 @@ class Neuron:
         self.has_computed: bool = False
 
     def can_accept(self, single_use: bool = False) -> bool:
-        if not self.is_operational or self.pending_fault:
+        if not self.is_operational or self.pending_fault or (self.row == 0 and not self.input_stream_enabled):
             return False
         if single_use and self.has_computed:
             return False
@@ -224,6 +227,11 @@ class Neuron:
         Сбой вступит в силу ТОЛЬКО ПОСЛЕ того, как заявка завершит обслуживание
         или покинет систему по причине отказа.
         """
+        if self.row == 0:
+            self.input_stream_enabled = not self.input_stream_enabled
+            return not self.input_stream_enabled, (
+                "input_disabled" if not self.input_stream_enabled else "input_enabled"
+            )
         if self.state == NeuronState.FAULTY:
             self.is_operational = True
             self.state = NeuronState.FREE
@@ -250,6 +258,8 @@ class Neuron:
             "is_operational": self.is_operational,
             "state": self.state,
             "pending_fault": getattr(self, "pending_fault", False),
+            "is_input": self.row == 0,
+            "input_stream_enabled": self.input_stream_enabled,
             "remaining_time": self.remaining_time,
             "ticks_left": self.remaining_time,
             "request_id": self.current_request.id if self.current_request else None,
@@ -278,6 +288,12 @@ class SimulationSnapshot:
     arrival_mode: str = ArrivalMode.DETERMINISTIC.value
     arrival_rate: float = 0.5
     arrival_seed: Optional[int] = None
+    input_cursor: int = 0
+    random_q_enabled: bool = False
+    random_q_min: int = 2
+    random_q_max: int = 4
+    random_q_seed: Optional[int] = None
+    random_q_values: List[int] = field(default_factory=list)
 
 
 class BaseArchitecture(abc.ABC):
@@ -310,6 +326,12 @@ class BaseArchitecture(abc.ABC):
         self.completed_count: int = 0
         self.rejected_count: int = 0
         self.next_input_idx: int = 0
+        self.input_cursor: int = 0
+        self.random_q_enabled: bool = False
+        self.random_q_min: int = 2
+        self.random_q_max: int = q_required
+        self.random_q_seed: Optional[int] = None
+        self.random_q_values: List[int] = []
 
         self.all_requests: List[Request] = []
         self.logs: List[Dict[str, str]] = []
@@ -413,6 +435,39 @@ class BaseArchitecture(abc.ABC):
             "schedule": dict(self.poisson_schedule),
         }
 
+    def set_random_q(
+        self,
+        enabled: bool,
+        min_q: int = 2,
+        max_q: Optional[int] = None,
+        seed: Optional[int] = None,
+    ) -> None:
+        """Выбирать разрядность отдельно для каждой заявки в заданных границах.
+
+        Последовательность создаётся один раз и сохраняется в истории, чтобы
+        перемотка и ветвление не меняли уже выбранные значения.
+        """
+        upper = self.q_required if max_q is None else int(max_q)
+        lower = int(min_q)
+        if lower < 1 or upper < lower:
+            raise ValueError("Некорректный диапазон случайной разрядности")
+        self.truncate_future()
+        log_start = len(self.logs)
+        self.random_q_enabled = bool(enabled)
+        self.random_q_min = lower
+        self.random_q_max = upper
+        if self.random_q_enabled:
+            self.random_q_seed = seed if seed is not None else random.SystemRandom().randrange(2**63)
+            rng = random.Random(self.random_q_seed)
+            self.random_q_values = [rng.randint(lower, upper) for _ in range(self.total_initial_requests)]
+            self.log_event("SYS", f"Случайная разрядность каждой заявки: q={lower}..{upper}.")
+        else:
+            self.random_q_seed = None
+            self.random_q_values = []
+            self.log_event("SYS", f"Постоянная разрядность заявок: q={self.q_required}.")
+        if self.history:
+            self._update_current_snapshot(self.logs[log_start:])
+
     def set_history_enabled(self, enabled: bool) -> None:
         """Отключить дорогие снимки для headless/batch-прогонов.
 
@@ -453,7 +508,15 @@ class BaseArchitecture(abc.ABC):
 
     def is_finished(self) -> bool:
         if self.next_input_idx < self.total_initial_requests:
-            return False
+            enabled = any(n.row == 0 and n.input_stream_enabled for n in self.all_neurons())
+            if self.arrival_mode == ArrivalMode.POISSON.value:
+                future_arrivals = any(tick > self.current_tick for tick in self.poisson_schedule)
+            elif self.generation_ticks is not None:
+                future_arrivals = any(tick > self.current_tick for tick in self.generation_ticks)
+            else:
+                future_arrivals = True
+            if enabled and future_arrivals:
+                return False
         return self.current_tick > 0 and all(r.is_finished() for r in self.all_requests)
 
     def inject_initial_requests(self, tick: int) -> List[Request]:
@@ -470,16 +533,30 @@ class BaseArchitecture(abc.ABC):
             )
             requested_count = 1 if should_generate else 0
 
+        input_neurons = sorted((n for n in self.all_neurons() if n.row == 0), key=lambda n: n.col)
+        if not input_neurons or not any(n.input_stream_enabled for n in input_neurons):
+            return []
+
         requests: List[Request] = []
         for _ in range(min(requested_count, self.total_initial_requests - self.next_input_idx)):
-            col = self.next_input_idx % self.input_columns_count
+            for _ in range(len(input_neurons)):
+                index = self.input_cursor % len(input_neurons)
+                self.input_cursor = (index + 1) % len(input_neurons)
+                entry = input_neurons[index]
+                if entry.input_stream_enabled:
+                    break
             req_id = self.next_input_idx + 1
+            required_q = (
+                self.random_q_values[self.next_input_idx]
+                if self.random_q_enabled and self.next_input_idx < len(self.random_q_values)
+                else self.q_required
+            )
             self.next_input_idx += 1
             requests.append(
                 Request(
                     request_id=req_id,
-                    q_required=self.q_required,
-                    input_neuron_index=(0, col),
+                    q_required=required_q,
+                    input_neuron_index=entry.address,
                     created_at_tick=tick,
                 )
             )
@@ -523,6 +600,12 @@ class BaseArchitecture(abc.ABC):
             arrival_mode=self.arrival_mode,
             arrival_rate=self.arrival_rate,
             arrival_seed=self.arrival_seed,
+            input_cursor=self.input_cursor,
+            random_q_enabled=self.random_q_enabled,
+            random_q_min=self.random_q_min,
+            random_q_max=self.random_q_max,
+            random_q_seed=self.random_q_seed,
+            random_q_values=list(self.random_q_values),
         )
         if not self.record_history and self.history:
             return
@@ -555,6 +638,12 @@ class BaseArchitecture(abc.ABC):
             arrival_mode=self.arrival_mode,
             arrival_rate=self.arrival_rate,
             arrival_seed=self.arrival_seed,
+            input_cursor=self.input_cursor,
+            random_q_enabled=self.random_q_enabled,
+            random_q_min=self.random_q_min,
+            random_q_max=self.random_q_max,
+            random_q_seed=self.random_q_seed,
+            random_q_values=list(self.random_q_values),
         )
 
     def _restore_from_snapshot(self, s: SimulationSnapshot) -> None:
@@ -568,6 +657,12 @@ class BaseArchitecture(abc.ABC):
         self.arrival_mode = getattr(s, "arrival_mode", self.arrival_mode)
         self.arrival_rate = getattr(s, "arrival_rate", self.arrival_rate)
         self.arrival_seed = getattr(s, "arrival_seed", self.arrival_seed)
+        self.input_cursor = getattr(s, "input_cursor", 0)
+        self.random_q_enabled = getattr(s, "random_q_enabled", False)
+        self.random_q_min = getattr(s, "random_q_min", 2)
+        self.random_q_max = getattr(s, "random_q_max", self.q_required)
+        self.random_q_seed = getattr(s, "random_q_seed", None)
+        self.random_q_values = list(getattr(s, "random_q_values", []))
 
         is_dict = isinstance(s.neurons_state, dict)
         for n in self.all_neurons():
@@ -582,6 +677,7 @@ class BaseArchitecture(abc.ABC):
             if info:
                 n.is_operational = info.get("is_operational", True)
                 n.pending_fault = info.get("pending_fault", False)
+                n.input_stream_enabled = info.get("input_stream_enabled", True)
                 n.state = info["state"]
                 n.remaining_time = info.get("remaining_time", 0)
                 n.q_stage = info.get("q_stage", 0)
@@ -601,7 +697,11 @@ class BaseArchitecture(abc.ABC):
             return False
         is_fault_active, status = neuron.toggle_fault()
 
-        if status == "restored":
+        if status == "input_disabled":
+            self.log_event("INPUT_DISABLED", f"У входного нейрона {neuron.address} отключён входной поток.")
+        elif status == "input_enabled":
+            self.log_event("INPUT_ENABLED", f"У входного нейрона {neuron.address} включён входной поток.")
+        elif status == "restored":
             self.log_event("SYS", f"Нейрон {neuron.address} восстановлен и снова исправен.")
         elif status == "pending":
             req_id = neuron.current_request.id if neuron.current_request else "?"
@@ -613,29 +713,29 @@ class BaseArchitecture(abc.ABC):
         elif status == "cancelled_pending":
             self.log_event("SYS", f"Отложенный сбой узла {neuron.address} отменен.")
         elif status == "immediate":
-            self.log_event("FAULT", f"Нейрон {neuron.address} отключен (аппаратный сбой).")
+            self.log_event("FAULT", f"Нейрон {neuron.address} переведен в неисправное состояние.")
 
         if self.history:
             self._update_current_snapshot(self.logs[log_start:])
         return is_fault_active
 
-    def randomize_faults(self, count: int = 1, probability: float = 1.0, seed: Optional[int] = None) -> List[str]:
+    def randomize_faults(self, count: int = 1, probability: float = 1.0, seed: Optional[int] = None) -> List[Tuple[int, int]]:
         """Inject random faults; busy neurons receive a deferred pending_fault."""
         rng = random.Random(seed)
-        candidates = [n for n in self.all_neurons() if n.is_operational and not n.pending_fault]
+        candidates = [n for n in self.all_neurons() if n.row != 0 and n.is_operational and not n.pending_fault]
         rng.shuffle(candidates)
         selected = [n for n in candidates[:max(0, count)] if rng.random() <= max(0.0, min(1.0, probability))]
         if not selected:
             return []
         self.truncate_future()
         log_start = len(self.logs)
-        changed: List[str] = []
+        changed: List[Tuple[int, int]] = []
         for neuron in selected:
             active, status = neuron.toggle_fault()
             if status == "pending":
                 self.log_event("FAULT", f"Случайный сбой {neuron.address} отложен до завершения текущей заявки.")
             elif active:
-                self.log_event("FAULT", f"Случайный сбой: нейрон {neuron.address} отключен.")
+                self.log_event("FAULT", f"Случайная неисправность: нейрон {neuron.address} переведен в неисправное состояние.")
             if status != "cancelled_pending":
                 changed.append(neuron.address)
         if changed:
@@ -655,7 +755,7 @@ class BaseArchitecture(abc.ABC):
         finishes its current request and only then becomes faulty.
         """
         rng = random.Random(seed)
-        candidates = [n for n in self.all_neurons() if n.is_operational and not n.pending_fault]
+        candidates = [n for n in self.all_neurons() if n.row != 0 and n.is_operational and not n.pending_fault]
         rng.shuffle(candidates)
         probability = max(0.0, min(1.0, probability))
         selected = [n for n in candidates[:max(0, count)] if rng.random() <= probability]
@@ -689,6 +789,9 @@ class BaseArchitecture(abc.ABC):
         addresses = self.scheduled_faults.pop(tick, [])
         for address in addresses:
             neuron = self.get_neuron(address)
+            if neuron is not None and neuron.row == 0:
+                self.log_event("FAULT_SKIP", f"Плановая неисправность {address} пропущена: входной нейрон не может стать неисправным.")
+                continue
             if neuron is None or not neuron.is_operational and neuron.state == NeuronState.FAULTY:
                 self.log_event("FAULT_SKIP", f"Плановый отказ {address} пропущен: узел уже неисправен.")
                 continue
@@ -700,7 +803,7 @@ class BaseArchitecture(abc.ABC):
                     f"Плановый случайный отказ {address} отложен до завершения заявки #{req_id}.",
                 )
             elif active:
-                self.log_event("FAULT", f"Плановый случайный отказ: нейрон {address} отключен.")
+                self.log_event("FAULT", f"Плановая неисправность: нейрон {address} переведен в неисправное состояние.")
 
     def step_simulation(self) -> None:
         if self.is_finished():
@@ -829,6 +932,7 @@ class BaseArchitecture(abc.ABC):
         self.completed_count = 0
         self.rejected_count = 0
         self.next_input_idx = 0
+        self.input_cursor = 0
         self.all_requests.clear()
         self.logs.clear()
         self.history.clear()
@@ -972,7 +1076,7 @@ class PyramidalArchitecture(BaseArchitecture):
         q_required: int = 4,
         total_initial_requests: int = 4,
         single_use: bool = False,
-        return_to_origin: bool = True,
+        return_to_origin: bool = False,
         generation_ticks: Optional[List[int]] = None
     ):
         super().__init__(
@@ -1074,13 +1178,6 @@ class PyramidalArchitecture(BaseArchitecture):
                             "color": "#4fc3f7" if kind == "primary" else "#555555"
                         })
 
-                edges.append({
-                    "from": (r, c),
-                    "to": (r, (c + 1) % w),
-                    "type": "lateral",
-                    "color": "#444444"
-                })
-
         return {
             "type": "pyramidal",
             "name": f"Пирамидальная архитектура ({'-'.join(map(str, self.widths))})",
@@ -1108,7 +1205,7 @@ class RhomboidArchitecture(BaseArchitecture):
         q_required: int = 4,
         total_initial_requests: int = 4,
         single_use: bool = False,
-        return_to_origin: bool = True,
+        return_to_origin: bool = False,
         generation_ticks: Optional[List[int]] = None
     ):
         super().__init__(
@@ -1208,13 +1305,6 @@ class RhomboidArchitecture(BaseArchitecture):
                             "type": kind,
                             "color": "#4fc3f7" if kind == "primary" else "#555555"
                         })
-
-                edges.append({
-                    "from": (r, c),
-                    "to": (r, (c + 1) % w),
-                    "type": "lateral",
-                    "color": "#444444"
-                })
 
         return {
             "type": "rhomboid",

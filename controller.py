@@ -99,7 +99,7 @@ class SimulationController:
         self.notify("tick", self.arch.current_tick)
         return res
 
-    def randomize_faults(self, count: int = 1, probability: float = 1.0, seed: Optional[int] = None) -> list[str]:
+    def randomize_faults(self, count: int = 1, probability: float = 1.0, seed: Optional[int] = None) -> list[tuple[int, int]]:
         changed = self.arch.randomize_faults(count=count, probability=probability, seed=seed)
         self.notify("tick", self.arch.current_tick)
         return changed

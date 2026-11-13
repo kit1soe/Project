@@ -33,6 +33,10 @@ CREATE TABLE IF NOT EXISTS runs (
     arrival_mode TEXT DEFAULT 'deterministic',
     arrival_rate REAL,
     arrival_seed INTEGER,
+    random_q_enabled INTEGER DEFAULT 0,
+    random_q_min INTEGER,
+    random_q_max INTEGER,
+    random_q_seed INTEGER,
     app_version TEXT,
     experiment_name TEXT,
     failure_mode TEXT,
@@ -94,6 +98,7 @@ CREATE TABLE IF NOT EXISTS neuron_states (
     state_code TEXT,
     is_operational INTEGER,
     pending_fault INTEGER,
+    input_stream_enabled INTEGER DEFAULT 1,
     remaining_time INTEGER,
     q_stage INTEGER,
     request_id INTEGER,
@@ -249,6 +254,10 @@ def _connect(path: str | Path) -> sqlite3.Connection:
         "arrival_mode": "TEXT DEFAULT 'deterministic'",
         "arrival_rate": "REAL",
         "arrival_seed": "INTEGER",
+        "random_q_enabled": "INTEGER DEFAULT 0",
+        "random_q_min": "INTEGER",
+        "random_q_max": "INTEGER",
+        "random_q_seed": "INTEGER",
     }.items():
         if column not in existing_columns:
             connection.execute(f"ALTER TABLE runs ADD COLUMN {column} {declaration}")
@@ -266,6 +275,11 @@ def _connect(path: str | Path) -> sqlite3.Connection:
         connection.execute(
             "UPDATE requests SET status_code='IN_PROGRESS' WHERE status_code IS NULL AND status LIKE '%обработ%'"
         )
+    neuron_columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(neuron_states)").fetchall()
+    }
+    if "input_stream_enabled" not in neuron_columns:
+        connection.execute("ALTER TABLE neuron_states ADD COLUMN input_stream_enabled INTEGER DEFAULT 1")
     connection.commit()
     return connection
 
@@ -403,9 +417,10 @@ class AnalyticsRecorder:
             INSERT INTO runs(
                 created_at, architecture, topology_json, q_required, routing_mode,
                 total_initial_requests, single_use, generation_ticks_json,
-                arrival_mode, arrival_rate, arrival_seed, app_version,
+                arrival_mode, arrival_rate, arrival_seed,
+                random_q_enabled, random_q_min, random_q_max, random_q_seed, app_version,
                 experiment_name, failure_mode, failure_target_count, failure_probability, failure_seed
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 _now(),
@@ -419,6 +434,10 @@ class AnalyticsRecorder:
                 getattr(architecture, "arrival_mode", "deterministic"),
                 getattr(architecture, "arrival_rate", None),
                 getattr(architecture, "arrival_seed", None),
+                int(bool(getattr(architecture, "random_q_enabled", False))),
+                getattr(architecture, "random_q_min", None),
+                getattr(architecture, "random_q_max", None),
+                getattr(architecture, "random_q_seed", None),
                 "ns-adc-analytics-v2",
                 metadata.get("experiment_name", architecture_name),
                 metadata.get("failure_mode", "none"),
@@ -637,10 +656,10 @@ class AnalyticsRecorder:
             self.db.execute(
                 """
                 INSERT OR REPLACE INTO neuron_states(
-                    run_id,history_index,tick,row,col,state,state_code,is_operational,pending_fault,
+                    run_id,history_index,tick,row,col,state,state_code,is_operational,pending_fault,input_stream_enabled,
                     remaining_time,q_stage,request_id,processed_requests_count,
                     unprocessed_requests_count,trail_request_id,has_computed
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     self.run_id,
@@ -652,6 +671,7 @@ class AnalyticsRecorder:
                     getattr(state, "name", None),
                     int(bool(getattr(neuron, "is_operational", True))),
                     int(bool(getattr(neuron, "pending_fault", False))),
+                    int(bool(getattr(neuron, "input_stream_enabled", True))),
                     getattr(neuron, "remaining_time", 0),
                     getattr(neuron, "q_stage", 0),
                     getattr(current_request, "id", None),
@@ -847,6 +867,10 @@ class AnalyticsRecorder:
             "arrival_mode": run["arrival_mode"] or "deterministic",
             "arrival_rate": run["arrival_rate"],
             "arrival_seed": run["arrival_seed"],
+            "random_q_enabled": bool(run["random_q_enabled"]),
+            "random_q_min": run["random_q_min"],
+            "random_q_max": run["random_q_max"],
+            "random_q_seed": run["random_q_seed"],
             "current_metrics": dict(metric) if metric else {},
         }
 
@@ -912,7 +936,7 @@ class AnalyticsRecorder:
             return []
         rows = self.db.execute(
             """
-            SELECT row,col,state,state_code,is_operational,pending_fault,processed_requests_count,
+            SELECT row,col,state,state_code,is_operational,pending_fault,input_stream_enabled,processed_requests_count,
                    unprocessed_requests_count,request_id
             FROM neuron_states WHERE run_id=? AND history_index=? ORDER BY row,col
             """,

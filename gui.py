@@ -13,7 +13,7 @@ from PySide6.QtCore import Qt, QTimer, QPoint, QRectF, QPointF
 from PySide6.QtGui import QFont, QPainter, QPen, QColor, QBrush
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QGridLayout, QPushButton, QLabel, QSpinBox, QDoubleSpinBox, QComboBox,
+    QGridLayout, QPushButton, QLabel, QSpinBox, QDoubleSpinBox, QComboBox, QCheckBox,
     QTextEdit, QSlider, QSplitter, QTabWidget, QTableWidget, QTableWidgetItem,
     QHeaderView, QAbstractItemView
 )
@@ -61,6 +61,8 @@ class NeuronButton(QPushButton):
         trail_req_id = info.get("trail_request_id")
         has_computed: bool = info.get("has_computed", False)
         pending_fault: bool = info.get("pending_fault", False)
+        is_input: bool = info.get("is_input", self.address[0] == 0)
+        input_enabled: bool = info.get("input_stream_enabled", True)
         addr = info.get("address", self.node_label)
         if isinstance(addr, (tuple, list)) and len(addr) == 2:
             addr_str = f"[{addr[0]}, {addr[1]}]"
@@ -68,17 +70,21 @@ class NeuronButton(QPushButton):
             addr_str = str(addr)
 
         if state == NeuronState.FAULTY:
-            text = f"{addr_str}\nСБОЙ"
+            text = f"{addr_str}\nНеисправен"
             bg, fg, border, hover = "#381b1d", "#ef5350", "1px solid #c62828", "background-color: #4a2225;"
         elif state == NeuronState.BUSY:
             c = req_color or "#00BCD4"
             stage_str = f"·q{q_stage}" if q_stage > 0 else ""
             if pending_fault:
-                text = f"{addr_str}\n#{req_id}{stage_str} (T:{ticks_left}) [СБОЙ]"
+                text = f"{addr_str}\n#{req_id}{stage_str} (T:{ticks_left}) [ОТЛ.]"
                 bg, fg, border, hover = self._hex_to_rgba(c, 0.32), "#ffffff", "2px dashed #ef5350", ""
             else:
-                text = f"{addr_str}\n#{req_id}{stage_str} (T:{ticks_left})"
+                suffix = " [вход откл.]" if is_input and not input_enabled else ""
+                text = f"{addr_str}\n#{req_id}{stage_str} (T:{ticks_left}){suffix}"
                 bg, fg, border, hover = self._hex_to_rgba(c, 0.32), "#ffffff", f"2px solid {c}", ""
+        elif is_input and not input_enabled:
+            text = f"{addr_str}\nВход отключён"
+            bg, fg, border, hover = "#302b1b", "#e8be57", "2px dashed #bb9239", "background-color: #40381e;"
         elif state == NeuronState.EXHAUSTED or has_computed:
             c = trail_color or "#546e7a"
             tag = f"Готов #{trail_req_id}" if trail_req_id else "Готов"
@@ -111,10 +117,17 @@ class NeuronButton(QPushButton):
         processed = info.get("processed_requests_count", 0)
         unprocessed = info.get("unprocessed_requests_count", 0)
 
+        input_text = (
+            f"Входной поток: {'включён' if input_enabled else 'отключён'}\n"
+            "Нажмите, чтобы изменить состояние входа\n"
+            if is_input else "Нажмите, чтобы изменить исправность нейрона\n"
+        )
         self.setToolTip(
             f"Адрес: {addr}\n"
-            f"Состояние: {'Исправен' if is_operational else 'Сбой'}\n"
+            f"Состояние: {'Исправен' if is_operational else 'Неисправен'}\n"
+            f"{input_text}"
             f"Статус: {state.value}\n"
+            f"Отложенная неисправность: {'да' if pending_fault else 'нет'}\n"
             f"Текущая заявка: #{req_id if req_id else 'нет'} (звено {q_stage})\n"
             f"Оставшееся время жизни: {ticks_left} т.\n"
             f"Обработано этим узлом: {processed}\n"
@@ -448,6 +461,8 @@ class AnalyticsHeatmap(QWidget):
             x = origin_x + col * cell_w + 2
             y = origin_y + row * cell_h + 2
             color = self.COLORS.get(state_code, self.COLORS["FREE"])
+            if row == 0 and not node.get("input_stream_enabled", True):
+                color = QColor("#5b4a20")
             painter.setBrush(color)
             painter.setPen(QPen(QColor("#ef5350") if node.get("pending_fault") else QColor("#58636f"), 2 if node.get("pending_fault") else 1))
             painter.drawRoundedRect(x, y, cell_w - 4, cell_h - 4, 4, 4)
@@ -622,9 +637,7 @@ class MainWindow(QMainWindow):
         self.q_required: int = 4
         self.total_requests: int = 6
         self.return_to_origin: bool = True
-        self.arrival_mode: str = "deterministic"
-        self.arrival_rate: float = 0.5
-        self.arrival_seed: Optional[int] = 0
+        self._selected_topology: str = "torus"
 
         # Базовая архитектура по умолчанию: Тороидальная матрица 6x6
         self.arch: BaseArchitecture = ToroidalGridArchitecture(
@@ -778,6 +791,11 @@ class MainWindow(QMainWindow):
         self.spin_q.valueChanged.connect(self._on_q_changed)
         params_bar.addWidget(self.spin_q)
 
+        self.chk_random_q = QCheckBox("Случайная q")
+        self.chk_random_q.setToolTip("Для каждой заявки случайно выбирается q от 2 до указанного значения")
+        self.chk_random_q.toggled.connect(self._on_random_q_changed)
+        params_bar.addWidget(self.chk_random_q)
+
         params_bar.addWidget(QLabel("Заявок N:"))
         self.spin_n = QSpinBox()
         self.spin_n.setRange(1, 24)
@@ -797,71 +815,44 @@ class MainWindow(QMainWindow):
         self.combo_mode.currentIndexChanged.connect(self._on_routing_mode_changed)
         params_bar.addWidget(self.combo_mode)
 
-        arrival_bar = QHBoxLayout()
-        arrival_bar.setSpacing(8)
-        arrival_bar.addWidget(QLabel("Поток заявок:"))
-        self.combo_arrival_mode = QComboBox()
-        self.combo_arrival_mode.addItem("По расписанию", "deterministic")
-        self.combo_arrival_mode.addItem("Пуассоновский", "poisson")
-        self.combo_arrival_mode.currentIndexChanged.connect(self._on_arrival_mode_changed)
-        arrival_bar.addWidget(self.combo_arrival_mode)
+        params_bar.addStretch(1)
+        main_layout.addLayout(params_bar)
 
-        arrival_bar.addWidget(QLabel("λ:"))
-        self.spin_arrival_rate = QDoubleSpinBox()
-        self.spin_arrival_rate.setRange(0.01, 10.0)
-        self.spin_arrival_rate.setSingleStep(0.05)
-        self.spin_arrival_rate.setDecimals(3)
-        self.spin_arrival_rate.setValue(self.arrival_rate)
-        self.spin_arrival_rate.setToolTip("Среднее число заявок на один такт")
-        self.spin_arrival_rate.valueChanged.connect(self._on_arrival_rate_changed)
-        arrival_bar.addWidget(self.spin_arrival_rate)
-
-        arrival_bar.addWidget(QLabel("Seed потока:"))
-        self.spin_arrival_seed = QSpinBox()
-        self.spin_arrival_seed.setRange(-1, 2_147_483_647)
-        self.spin_arrival_seed.setValue(self.arrival_seed)
-        self.spin_arrival_seed.setSpecialValueText("случайный")
-        self.spin_arrival_seed.setToolTip("-1 — новый случайный поток при каждом запуске")
-        self.spin_arrival_seed.valueChanged.connect(self._on_arrival_seed_changed)
-        arrival_bar.addWidget(self.spin_arrival_seed)
-
-        arrival_bar.addWidget(QLabel("Для пуассона λ — заявок/такт"))
-        arrival_bar.addStretch(1)
-
-        params_bar.addWidget(QLabel("Случайные сбои:"))
+        fault_bar = QHBoxLayout()
+        fault_bar.setSpacing(8)
+        fault_bar.addWidget(QLabel("Случайные неисправности:"))
         self.spin_faults = QSpinBox()
         self.spin_faults.setRange(1, 100)
         self.spin_faults.setValue(1)
-        self.spin_faults.setToolTip("Количество случайно выбранных нейронов")
-        params_bar.addWidget(self.spin_faults)
-        params_bar.addWidget(QLabel("Вероятность:"))
+        self.spin_faults.setToolTip("Количество случайно выбранных не входных нейронов")
+        fault_bar.addWidget(self.spin_faults)
+        fault_bar.addWidget(QLabel("Вероятность:"))
         self.spin_fault_probability = QDoubleSpinBox()
         self.spin_fault_probability.setRange(0.0, 1.0)
         self.spin_fault_probability.setSingleStep(0.1)
         self.spin_fault_probability.setDecimals(2)
         self.spin_fault_probability.setValue(1.0)
         self.spin_fault_probability.setToolTip("Вероятность применения отказа к каждому выбранному нейрону")
-        params_bar.addWidget(self.spin_fault_probability)
-        params_bar.addWidget(QLabel("Seed:"))
+        fault_bar.addWidget(self.spin_fault_probability)
+        fault_bar.addWidget(QLabel("Seed:"))
         self.spin_fault_seed = QSpinBox()
         self.spin_fault_seed.setRange(-1, 2_147_483_647)
         self.spin_fault_seed.setValue(-1)
         self.spin_fault_seed.setSpecialValueText("случайный")
         self.spin_fault_seed.setToolTip("-1 — новый случайный seed при каждом запуске")
-        params_bar.addWidget(self.spin_fault_seed)
+        fault_bar.addWidget(self.spin_fault_seed)
         self.btn_random_faults = QPushButton("Сгенерировать")
         self.combo_fault_mode = QComboBox()
         self.combo_fault_mode.addItem("Сразу", "immediate")
         self.combo_fault_mode.addItem("Распределить по времени", "scheduled")
         self.combo_fault_mode.setToolTip("Сразу отключить выбранные узлы или запланировать их отказы на будущие такты")
-        params_bar.addWidget(self.combo_fault_mode)
-        self.btn_random_faults.setToolTip("Случайно отключить нейроны сейчас или распределить отказы по будущим тактам")
+        fault_bar.addWidget(self.combo_fault_mode)
+        self.btn_random_faults.setToolTip("Сделать неисправными рабочие нейроны сейчас или на будущих тактах; входы не выбираются")
         self.btn_random_faults.clicked.connect(self._randomize_faults)
-        params_bar.addWidget(self.btn_random_faults)
+        fault_bar.addWidget(self.btn_random_faults)
 
-        params_bar.addStretch(1)
-        main_layout.addLayout(params_bar)
-        main_layout.addLayout(arrival_bar)
+        fault_bar.addStretch(1)
+        main_layout.addLayout(fault_bar)
 
         # 3. Рабочая область: Графический канвас слева, статистика и лог справа
         splitter = QSplitter(Qt.Horizontal)
@@ -1033,6 +1024,20 @@ class MainWindow(QMainWindow):
         key = self.combo_topo.currentData()
         self.ctrl.pause()
 
+        if key != self._selected_topology and key in ("pyramid", "rhombus"):
+            self.return_to_origin = False
+            self.combo_mode.blockSignals(True)
+            self.combo_mode.setCurrentIndex(self.combo_mode.findData(False))
+            self.combo_mode.blockSignals(False)
+        self._selected_topology = key
+        # В пирамиде и ромбе пять последовательных слоёв, поэтому q=6 при
+        # движении только вниз заведомо не может построить измерительный тракт.
+        self.spin_q.blockSignals(True)
+        self.spin_q.setMaximum(5 if key in ("pyramid", "rhombus") else 6)
+        self.q_required = self.spin_q.value()
+        self.spin_q.blockSignals(False)
+        self._update_q_formula()
+
         if key == "torus":
             self.arch = ToroidalGridArchitecture(
                 rows=6, cols=6,
@@ -1092,7 +1097,8 @@ class MainWindow(QMainWindow):
                 total_initial_requests=self.total_requests
             )
 
-        self._apply_arrival_settings()
+        if self.chk_random_q.isChecked():
+            self.arch.set_random_q(True, min_q=2, max_q=self.q_required)
         self.ctrl.set_architecture(self.arch)
         self.canvas.rebuild_canvas()
         self.refresh_all()
@@ -1111,38 +1117,22 @@ class MainWindow(QMainWindow):
 
     def _on_q_changed(self, val: int) -> None:
         self.q_required = val
-        t_life = 2 * val + val + 2
-        self.lbl_formula.setText(f"Время жизни: 2*q + q + 2 = {t_life} т.")
+        self._update_q_formula()
         self._on_topo_changed(self.combo_topo.currentIndex())
 
     def _on_n_changed(self, val: int) -> None:
         self.total_requests = val
         self._on_topo_changed(self.combo_topo.currentIndex())
 
-    def _apply_arrival_settings(self) -> None:
-        """Перенести выбранный режим потока в текущую архитектуру."""
-        if not hasattr(self, "combo_arrival_mode"):
-            return
-        self.arrival_mode = str(self.combo_arrival_mode.currentData() or "deterministic")
-        self.arrival_rate = float(self.spin_arrival_rate.value())
-        seed = self.spin_arrival_seed.value()
-        self.arrival_seed = None if seed < 0 else int(seed)
-        self.arch.set_arrival_process(
-            mode=self.arrival_mode,
-            rate=self.arrival_rate,
-            seed=self.arrival_seed,
-        )
-
-    def _on_arrival_mode_changed(self, index: int) -> None:
+    def _on_random_q_changed(self, checked: bool) -> None:
+        self._update_q_formula()
         self._on_topo_changed(self.combo_topo.currentIndex())
 
-    def _on_arrival_rate_changed(self, value: float) -> None:
-        if hasattr(self, "combo_topo"):
-            self._on_topo_changed(self.combo_topo.currentIndex())
-
-    def _on_arrival_seed_changed(self, value: int) -> None:
-        if hasattr(self, "combo_topo"):
-            self._on_topo_changed(self.combo_topo.currentIndex())
+    def _update_q_formula(self) -> None:
+        if self.chk_random_q.isChecked():
+            self.lbl_formula.setText(f"Случайная q: 2–{self.q_required}; T = 3q + 2")
+        else:
+            self.lbl_formula.setText(f"Время жизни: 2*q + q + 2 = {3 * self.q_required + 2} т.")
 
     def _on_slider_moved(self, val: int) -> None:
         if val != self.arch.current_history_index:
@@ -1179,9 +1169,6 @@ class MainWindow(QMainWindow):
             metadata={
                 "experiment_name": f"{self.arch.get_topology_info().get('type', 'run')}:live",
                 "failure_mode": mode,
-                "arrival_mode": self.arrival_mode if hasattr(self, "arrival_mode") else "deterministic",
-                "arrival_rate": self.arrival_rate if hasattr(self, "arrival_rate") else 0.5,
-                "arrival_seed": self.arrival_seed if hasattr(self, "arrival_seed") else None,
             },
         )
         self.refresh_all()

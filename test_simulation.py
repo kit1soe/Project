@@ -28,11 +28,75 @@ from models import (
     ArrivalMode, PoissonRequestGenerator,
 )
 from controller import SimulationController
-from analytics_db import AnalyticsRecorder
+from analytics_db import AnalyticsRecorder, SCHEMA
 from batch_experiments import run_batch, run_single
 
 
 class TestSimulation(unittest.TestCase):
+
+    def test_input_disconnect_preserves_busy_request_and_history(self):
+        arch = ToroidalGridArchitecture(rows=3, cols=2, q_required=2, total_initial_requests=2)
+        arch.step_forward()
+        entry = arch.get_neuron((0, 0))
+        first = arch.all_requests[0]
+        self.assertEqual(entry.state, NeuronState.BUSY)
+
+        self.assertTrue(arch.toggle_neuron_fault(0, 0))
+        self.assertFalse(entry.input_stream_enabled)
+        self.assertTrue(entry.is_operational)
+        self.assertFalse(entry.pending_fault)
+        arch.step_forward()
+        arch.step_forward()
+        self.assertEqual(arch.all_requests[1].input_neuron_index, (0, 1))
+        self.assertNotEqual(first.status, RequestStatus.REJECTED)
+
+        arch.step_backward()
+        self.assertFalse(arch.get_neuron((0, 0)).input_stream_enabled)
+        arch.step_forward()
+        arch.fast_forward_to_end()
+        self.assertTrue(arch.get_neuron((0, 0)).is_operational)
+        self.assertEqual(arch.rejected_count, 0)
+
+    def test_random_faults_never_select_input_neurons(self):
+        arch = ToroidalGridArchitecture(rows=3, cols=3, q_required=2, total_initial_requests=1)
+        changed = arch.randomize_faults(count=100, probability=1.0, seed=7)
+        self.assertTrue(changed)
+        self.assertTrue(all(row > 0 for row, _ in changed))
+        self.assertTrue(all(n.is_operational and n.input_stream_enabled for n in arch.all_neurons() if n.row == 0))
+
+    def test_random_q_is_per_request_and_reproducible(self):
+        arch = ToroidalGridArchitecture(rows=6, cols=6, q_required=4, total_initial_requests=12)
+        arch.set_random_q(True, min_q=2, max_q=4, seed=42)
+        expected = list(arch.random_q_values)
+        arch.fast_forward_to_end(max_ticks=200)
+        self.assertEqual([r.q_required for r in arch.all_requests], expected)
+        self.assertGreater(len(set(expected)), 1)
+        self.assertTrue(all(2 <= r.q_required <= 4 and r.service_time == 3 * r.q_required + 2 for r in arch.all_requests))
+        arch.go_to_history_tick(0)
+        self.assertEqual(arch.random_q_values, expected)
+
+    def test_pyramid_and_rhombus_connections_only_lead_down(self):
+        for architecture in (PyramidalArchitecture(), RhomboidArchitecture()):
+            self.assertFalse(architecture.return_to_origin)
+            for edge in architecture.get_topology_info()["edges"]:
+                self.assertEqual(edge["to"][0], edge["from"][0] + 1)
+            for neuron in architecture.all_neurons():
+                request = Request(1, q_required=4, input_neuron_index=(0, 0))
+                for neighbor, _ in architecture.get_candidate_neighbors(neuron, request):
+                    self.assertEqual(neighbor.row, neuron.row + 1)
+
+    def test_disabled_inputs_do_not_cause_rejected_requests(self):
+        arch = ToroidalGridArchitecture(rows=3, cols=2, q_required=2, total_initial_requests=3)
+        arch.toggle_neuron_fault(0, 0)
+        arch.toggle_neuron_fault(0, 1)
+        arch.step_forward()
+        self.assertTrue(arch.is_finished())
+        self.assertEqual(arch.total_generated, 0)
+        self.assertEqual(arch.rejected_count, 0)
+        arch.toggle_neuron_fault(0, 1)
+        arch.fast_forward_to_end(max_ticks=100)
+        self.assertEqual(arch.total_generated, 3)
+        self.assertTrue(all(r.input_neuron_index == (0, 1) for r in arch.all_requests))
 
     def test_poisson_request_generator_is_reproducible(self):
         """Одинаковый seed даёт одинаковое дискретное расписание заявок."""
@@ -104,6 +168,46 @@ class TestSimulation(unittest.TestCase):
             self.assertEqual(summary["arrival_mode"], "poisson")
             self.assertEqual(summary["arrival_rate"], 0.75)
             self.assertEqual(summary["arrival_seed"], 19)
+
+    def test_analytics_persists_random_q_and_disconnected_input(self):
+        with TemporaryDirectory() as tmp:
+            arch = ToroidalGridArchitecture(rows=3, cols=3, q_required=3, total_initial_requests=2)
+            arch.set_random_q(True, min_q=2, max_q=3, seed=23)
+            with AnalyticsRecorder(Path(tmp) / "analytics.sqlite") as recorder:
+                run_id = recorder.start_run(arch)
+                arch.toggle_neuron_fault(0, 1)
+                recorder.record_snapshot(arch)
+                summary = recorder.get_run_summary(run_id)
+                state = recorder.db.execute(
+                    "SELECT input_stream_enabled,is_operational FROM neuron_states WHERE run_id=? AND row=0 AND col=1",
+                    (run_id,),
+                ).fetchone()
+            self.assertTrue(summary["random_q_enabled"])
+            self.assertEqual(summary["random_q_seed"], 23)
+            self.assertEqual(tuple(state), (0, 1))
+
+    def test_existing_analytics_database_gains_input_and_q_columns(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "old.sqlite"
+            legacy_schema = SCHEMA
+            for line in (
+                "    random_q_enabled INTEGER DEFAULT 0,\n",
+                "    random_q_min INTEGER,\n",
+                "    random_q_max INTEGER,\n",
+                "    random_q_seed INTEGER,\n",
+                "    input_stream_enabled INTEGER DEFAULT 1,\n",
+            ):
+                legacy_schema = legacy_schema.replace(line, "")
+            db = sqlite3.connect(path)
+            try:
+                db.executescript(legacy_schema)
+            finally:
+                db.close()
+            with AnalyticsRecorder(path) as recorder:
+                run_columns = {row[1] for row in recorder.db.execute("PRAGMA table_info(runs)")}
+                neuron_columns = {row[1] for row in recorder.db.execute("PRAGMA table_info(neuron_states)")}
+                self.assertIn("random_q_seed", run_columns)
+                self.assertIn("input_stream_enabled", neuron_columns)
 
     def test_base_architecture_is_abstract(self):
         """Проверка, что BaseArchitecture абстрактен и не может быть создан напрямую."""
@@ -523,11 +627,14 @@ class TestSimulation(unittest.TestCase):
         # 1. Переключение на Пирамиду
         win.combo_topo.setCurrentIndex(1)
         self.assertEqual(win.ctrl.architecture.get_topology_info()["type"], "pyramidal")
+        self.assertFalse(win.ctrl.architecture.return_to_origin)
+        self.assertEqual(win.spin_q.maximum(), 5)
         win.ctrl.step_forward()
 
         # 2. Переключение на Ромб
         win.combo_topo.setCurrentIndex(2)
         self.assertEqual(win.ctrl.architecture.get_topology_info()["type"], "rhomboid")
+        self.assertFalse(win.ctrl.architecture.return_to_origin)
         win.ctrl.step_forward()
 
         # 3. Переключение на Star-8 (4 входа)
@@ -576,6 +683,12 @@ class TestSimulation(unittest.TestCase):
         self.assertEqual(win.ctrl.architecture.get_topology_info()["type"], "toroidal_grid")
         self.assertEqual(win.ctrl.architecture.cols, 6)
         win.ctrl.step_forward()
+        self.assertFalse(hasattr(win, "combo_arrival_mode"))
+        win.chk_random_q.setChecked(True)
+        self.assertTrue(win.ctrl.architecture.random_q_enabled)
+        win.canvas.buttons[(0, 0)].click()
+        self.assertFalse(win.ctrl.architecture.get_neuron((0, 0)).input_stream_enabled)
+        self.assertIn("отключён", win.canvas.buttons[(0, 0)].toolTip())
 
     def test_analytics_recorder_persists_detailed_state(self):
         """SQLite stores run metadata, snapshots, events and every neuron state."""
@@ -673,21 +786,22 @@ class TestSimulation(unittest.TestCase):
         arch = ToroidalGridArchitecture(rows=6, cols=6, q_required=4, total_initial_requests=1)
         ctrl = SimulationController(arch)
 
-        # Такт 1: Заявка #1 входит в узел (0, 0)
+        # Заявка занимает рабочий узел на следующем слое.
         ctrl.step_forward()
-        n00 = arch.get_neuron((0, 0))
-        self.assertEqual(n00.state, NeuronState.BUSY)
-        self.assertIsNotNone(n00.current_request)
+        ctrl.step_forward()
+        n10 = arch.get_neuron((1, 0))
+        self.assertEqual(n10.state, NeuronState.BUSY)
+        self.assertIsNotNone(n10.current_request)
         req = arch.all_requests[0]
         self.assertEqual(req.status, RequestStatus.IN_PROGRESS)
 
-        # Инжектируем сбой в занятый узел (0, 0)
-        is_active = arch.toggle_neuron_fault(0, 0)
+        # Инжектируем неисправность в занятый рабочий узел.
+        is_active = arch.toggle_neuron_fault(1, 0)
         self.assertTrue(is_active)
         # Узел НЕ сбрасывает заявку и НЕ становится FAULTY немедленно!
-        self.assertEqual(n00.state, NeuronState.BUSY)
-        self.assertTrue(n00.pending_fault)
-        self.assertTrue(n00.is_operational)
+        self.assertEqual(n10.state, NeuronState.BUSY)
+        self.assertTrue(n10.pending_fault)
+        self.assertTrue(n10.is_operational)
         self.assertEqual(req.status, RequestStatus.IN_PROGRESS)
         self.assertEqual(arch.rejected_count, 0)
 
@@ -697,11 +811,10 @@ class TestSimulation(unittest.TestCase):
         self.assertEqual(arch.completed_count, 1)
         self.assertEqual(arch.rejected_count, 0)
 
-        # После завершения обслуживания заявки узел (0, 0) обязан перейти в FAULTY
-        self.assertEqual(n00.state, NeuronState.FAULTY)
-        self.assertFalse(n00.is_operational)
-        self.assertFalse(n00.pending_fault)
-        self.assertFalse(n00.can_accept())
+        self.assertEqual(n10.state, NeuronState.FAULTY)
+        self.assertFalse(n10.is_operational)
+        self.assertFalse(n10.pending_fault)
+        self.assertFalse(n10.can_accept())
 
     def test_neuron_invulnerability_cancellation(self):
         """Проверка отмены отложенного сбоя при повторном клике по занятому узлу."""
@@ -709,67 +822,67 @@ class TestSimulation(unittest.TestCase):
         ctrl = SimulationController(arch)
 
         ctrl.step_forward()
-        n00 = arch.get_neuron((0, 0))
-        self.assertEqual(n00.state, NeuronState.BUSY)
+        ctrl.step_forward()
+        n10 = arch.get_neuron((1, 0))
+        self.assertEqual(n10.state, NeuronState.BUSY)
 
         # Клик 1: планирование сбоя
-        arch.toggle_neuron_fault(0, 0)
-        self.assertTrue(n00.pending_fault)
+        arch.toggle_neuron_fault(1, 0)
+        self.assertTrue(n10.pending_fault)
 
         # Клик 2: отмена отложенного сбоя
-        arch.toggle_neuron_fault(0, 0)
-        self.assertFalse(n00.pending_fault)
-        self.assertEqual(n00.state, NeuronState.BUSY)
+        arch.toggle_neuron_fault(1, 0)
+        self.assertFalse(n10.pending_fault)
+        self.assertEqual(n10.state, NeuronState.BUSY)
 
         ctrl.fast_forward()
         # По завершении узел свободен и исправен
-        self.assertEqual(n00.state, NeuronState.FREE)
-        self.assertTrue(n00.is_operational)
+        self.assertEqual(n10.state, NeuronState.FREE)
+        self.assertTrue(n10.is_operational)
 
     def test_neuron_invulnerability_on_rejected_request(self):
         """Проверка перехода в сбой после ухода заявки из системы по отказу."""
-        # Создаем узкую топологию, где неизбежен тупик на слое 1
         arch = ToroidalGridArchitecture(rows=6, cols=6, q_required=4, total_initial_requests=1)
-        # Блокируем всех потенциальных кандидатов на слое 1
+        # Блокируем следующий слой, оставляя рабочий узел слоя 1 исправным.
         for c in range(6):
-            arch.toggle_neuron_fault(1, c)
+            arch.toggle_neuron_fault(2, c)
 
         ctrl = SimulationController(arch)
-        ctrl.step_forward()  # Заявка #1 входит в (0, 0)
-        n00 = arch.get_neuron((0, 0))
-        self.assertEqual(n00.state, NeuronState.BUSY)
+        ctrl.step_forward()
+        ctrl.step_forward()
+        n10 = arch.get_neuron((1, 0))
+        self.assertEqual(n10.state, NeuronState.BUSY)
 
-        # Планируем сбой на входном узле (0, 0)
-        arch.toggle_neuron_fault(0, 0)
-        self.assertTrue(n00.pending_fault)
+        arch.toggle_neuron_fault(1, 0)
+        self.assertTrue(n10.pending_fault)
 
-        # Следующий шаг: тупик на слое 1, заявка сбрасывается
+        # Следующий шаг: тупик на слое 2, заявка сбрасывается.
         ctrl.step_forward()
         req = arch.all_requests[0]
         self.assertEqual(req.status, RequestStatus.REJECTED)
 
-        # При сбросе заявки узел (0, 0) освобождается и переходит в FAULTY
-        self.assertEqual(n00.state, NeuronState.FAULTY)
-        self.assertFalse(n00.is_operational)
-        self.assertFalse(n00.pending_fault)
+        self.assertEqual(n10.state, NeuronState.FAULTY)
+        self.assertFalse(n10.is_operational)
+        self.assertFalse(n10.pending_fault)
 
     def test_random_fault_preserves_busy_request_and_records_event(self):
         """Случайный сбой занятого ОИН откладывается и попадает в текущий снимок."""
-        arch = ToroidalGridArchitecture(rows=6, cols=6, q_required=4, total_initial_requests=1)
+        arch = ToroidalGridArchitecture(rows=2, cols=1, q_required=2, total_initial_requests=1)
         ctrl = SimulationController(arch)
+        ctrl.step_forward()
         ctrl.step_forward()
 
         changed = arch.randomize_faults(count=1, probability=1.0, seed=0)
-        n00 = arch.get_neuron((0, 0))
-        self.assertIn((0, 0), changed)
-        self.assertEqual(n00.state, NeuronState.BUSY)
-        self.assertTrue(n00.pending_fault)
+        n10 = arch.get_neuron((1, 0))
+        self.assertIn((1, 0), changed)
+        self.assertEqual(n10.state, NeuronState.BUSY)
+        self.assertTrue(n10.pending_fault)
         self.assertTrue(any(log["type"] == "FAULT" for log in arch.history[-1].new_logs))
 
         ctrl.fast_forward()
         self.assertEqual(arch.completed_count, 1)
-        self.assertEqual(n00.state, NeuronState.FAULTY)
-        self.assertFalse(n00.is_operational)
+        self.assertEqual(n10.state, NeuronState.FAULTY)
+        self.assertFalse(n10.is_operational)
 
     def test_random_fault_truncates_future_history(self):
         """Случайный отказ после перемотки создаёт новую ветку истории."""
