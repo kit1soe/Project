@@ -1045,8 +1045,16 @@ class ToroidalGridArchitecture(BaseArchitecture):
             next_r = r + 1
             for c in range(self.cols):
                 edges.append({"from": (r, c), "to": (next_r, c), "type": "primary", "color": "#00bcd4"})
-                edges.append({"from": (r, c), "to": (next_r, (c - 1) % self.cols), "type": "lateral", "color": "#546e7a"})
-                edges.append({"from": (r, c), "to": (next_r, (c + 1) % self.cols), "type": "lateral", "color": "#546e7a"})
+                edges.append({
+                    "from": (r, c), "to": (next_r, (c - 1) % self.cols),
+                    "type": "lateral", "color": "#546e7a",
+                    "wrap": self.cols > 2 and c == 0,
+                })
+                edges.append({
+                    "from": (r, c), "to": (next_r, (c + 1) % self.cols),
+                    "type": "lateral", "color": "#546e7a",
+                    "wrap": self.cols > 2 and c == self.cols - 1,
+                })
 
         return {
             "type": "toroidal_grid",
@@ -1064,20 +1072,28 @@ def _layer_offset(widths: List[int], row: int) -> int:
     return (max(widths) - widths[row]) // 2
 
 
-def _downward_columns(widths: List[int], row: int, col: int) -> List[Tuple[int, str]]:
-    """Вертикаль, затем соседние колонки следующего слоя без закольцовывания."""
+def _downward_columns(widths: List[int], row: int, col: int) -> List[Tuple[int, str, bool]]:
+    """Три связи вниз: вертикаль и два соседа с замыканием по краям."""
     if row >= len(widths) - 1:
         return []
     vertical = _layer_offset(widths, row) + col - _layer_offset(widths, row + 1)
+    next_width = widths[row + 1]
+    # В сужающемся слое у крайнего узла вертикали может не быть: первым
+    # пробуем ближайший узел, затем его левого и правого соседа по кольцу.
+    center = max(0, min(next_width - 1, vertical))
     return [
-        (candidate, direction)
-        for candidate, direction in (
-            (vertical, "прямо вниз"),
-            (vertical - 1, "обход вниз-влево"),
-            (vertical + 1, "обход вниз-вправо"),
-        )
-        if 0 <= candidate < widths[row + 1]
+        (center, "прямо вниз" if center == vertical else "вниз к ближайшему узлу", False),
+        ((center - 1) % next_width,
+         "обход вниз-влево через край" if center == 0 else "обход вниз-влево", center == 0),
+        ((center + 1) % next_width,
+         "обход вниз-вправо через край" if center == next_width - 1 else "обход вниз-вправо",
+         center == next_width - 1),
     ]
+
+
+def _validate_layer_widths(widths: List[int]) -> None:
+    if not widths or widths[0] < 1 or any(width < 3 for width in widths[1:]):
+        raise ValueError("Каждый следующий слой должен содержать минимум три узла для трёх связей")
 
 
 class PyramidalArchitecture(BaseArchitecture):
@@ -1085,7 +1101,7 @@ class PyramidalArchitecture(BaseArchitecture):
     Пирамидальная архитектура НС АЦП.
     Ширина слоев расширяется сверху вниз (W = [4, 5, 6, 7, 8]).
     Заявка идёт вертикально вниз, при неисправности — на соседний узел
-    следующего слоя. Горизонтального закольцовывания нет.
+    следующего слоя. Крайние узлы соединены с противоположным краем.
     Параметр return_to_origin сохранён для совместимости и игнорируется.
     """
     DEFAULT_WIDTHS = [4, 5, 6, 7, 8]
@@ -1107,6 +1123,7 @@ class PyramidalArchitecture(BaseArchitecture):
             generation_ticks=generation_ticks
         )
         self.widths = list(widths or self.DEFAULT_WIDTHS)
+        _validate_layer_widths(self.widths)
         self.rows = len(self.widths)
         self.neurons: List[List[Neuron]] = []
         self.reset_topology()
@@ -1132,7 +1149,7 @@ class PyramidalArchitecture(BaseArchitecture):
     def get_candidate_neighbors(self, neuron: Neuron, request: Request) -> List[Tuple[Neuron, str]]:
         return [
             (self.neurons[neuron.row + 1][col], direction)
-            for col, direction in _downward_columns(self.widths, neuron.row, neuron.col)
+            for col, direction, _ in _downward_columns(self.widths, neuron.row, neuron.col)
         ]
 
     def get_topology_info(self) -> Dict[str, Any]:
@@ -1153,13 +1170,14 @@ class PyramidalArchitecture(BaseArchitecture):
                 })
 
                 if r < self.rows - 1:
-                    for nc, direction in _downward_columns(self.widths, r, c):
-                        kind = "primary" if direction == "прямо вниз" else "lateral"
+                    for index, (nc, _, wraps) in enumerate(_downward_columns(self.widths, r, c)):
+                        kind = "primary" if index == 0 else "lateral"
                         edges.append({
                             "from": (r, c),
                             "to": (r + 1, nc),
                             "type": kind,
-                            "color": "#4fc3f7" if kind == "primary" else "#555555"
+                            "color": "#4fc3f7" if kind == "primary" else "#555555",
+                            "wrap": wraps,
                         })
 
         return {
@@ -1169,7 +1187,7 @@ class PyramidalArchitecture(BaseArchitecture):
             "rows": self.rows,
             "nodes": nodes,
             "edges": edges,
-            "wrap_horizontal": False
+            "wrap_horizontal": True
         }
 
 
@@ -1177,8 +1195,8 @@ class RhomboidArchitecture(BaseArchitecture):
     """
     Ромбовидная архитектура НС АЦП.
     Ширина слоев расширяется от входа к центру, затем сужается к выходу: W = [4, 6, 8, 6, 4].
-    Заявка идёт вертикально вниз; обход возможен только через соседний узел
-    следующего слоя, без перехода на противоположный край.
+    Заявка идёт вертикально вниз; соседние узлы следующего слоя образуют
+    кольцо, поэтому край связан с противоположным краем.
     Параметр return_to_origin сохранён для совместимости и игнорируется.
     """
     DEFAULT_WIDTHS = [4, 6, 8, 6, 4]
@@ -1200,6 +1218,7 @@ class RhomboidArchitecture(BaseArchitecture):
             generation_ticks=generation_ticks
         )
         self.widths = list(widths or self.DEFAULT_WIDTHS)
+        _validate_layer_widths(self.widths)
         self.rows = len(self.widths)
         self.neurons: List[List[Neuron]] = []
         self.reset_topology()
@@ -1225,7 +1244,7 @@ class RhomboidArchitecture(BaseArchitecture):
     def get_candidate_neighbors(self, neuron: Neuron, request: Request) -> List[Tuple[Neuron, str]]:
         return [
             (self.neurons[neuron.row + 1][col], direction)
-            for col, direction in _downward_columns(self.widths, neuron.row, neuron.col)
+            for col, direction, _ in _downward_columns(self.widths, neuron.row, neuron.col)
         ]
 
     def get_topology_info(self) -> Dict[str, Any]:
@@ -1246,13 +1265,14 @@ class RhomboidArchitecture(BaseArchitecture):
                 })
 
                 if r < self.rows - 1:
-                    for nc, direction in _downward_columns(self.widths, r, c):
-                        kind = "primary" if direction == "прямо вниз" else "lateral"
+                    for index, (nc, _, wraps) in enumerate(_downward_columns(self.widths, r, c)):
+                        kind = "primary" if index == 0 else "lateral"
                         edges.append({
                             "from": (r, c),
                             "to": (r + 1, nc),
                             "type": kind,
-                            "color": "#4fc3f7" if kind == "primary" else "#555555"
+                            "color": "#4fc3f7" if kind == "primary" else "#555555",
+                            "wrap": wraps,
                         })
 
         return {
@@ -1261,7 +1281,7 @@ class RhomboidArchitecture(BaseArchitecture):
             "widths": self.widths,
             "nodes": nodes,
             "edges": edges,
-            "wrap_horizontal": False,
+            "wrap_horizontal": True,
         }
 
 

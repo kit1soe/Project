@@ -76,19 +76,58 @@ class TestSimulation(unittest.TestCase):
         arch.go_to_history_tick(0)
         self.assertEqual(arch.random_q_values, expected)
 
-    def test_pyramid_and_rhombus_connections_only_lead_down(self):
+    def test_pyramid_and_rhombus_have_three_downward_connections(self):
         for architecture in (PyramidalArchitecture(), RhomboidArchitecture()):
-            self.assertFalse(architecture.return_to_origin)
-            topology = architecture.get_topology_info()
-            positions = {tuple(node["address"]): node["x"] for node in topology["nodes"]}
-            self.assertFalse(topology["wrap_horizontal"])
-            for edge in topology["edges"]:
-                self.assertEqual(edge["to"][0], edge["from"][0] + 1)
-                self.assertLessEqual(abs(positions[edge["to"]] - positions[edge["from"]]), 1 / max(architecture.widths) + 1e-9)
-            for neuron in architecture.all_neurons():
+            with self.subTest(architecture=type(architecture).__name__):
+                self.assertFalse(architecture.return_to_origin)
+                topology = architecture.get_topology_info()
+                self.assertTrue(topology["wrap_horizontal"])
                 request = Request(1, q_required=4, input_neuron_index=(0, 0))
-                for neighbor, _ in architecture.get_candidate_neighbors(neuron, request):
-                    self.assertEqual(neighbor.row, neuron.row + 1)
+                for neuron in architecture.all_neurons():
+                    candidates = architecture.get_candidate_neighbors(neuron, request)
+                    edges = [edge for edge in topology["edges"] if edge["from"] == neuron.address]
+                    targets = [neighbor.address for neighbor, _ in candidates]
+                    self.assertEqual(targets, [edge["to"] for edge in edges])
+                    if neuron.row == architecture.rows - 1:
+                        self.assertEqual(targets, [])
+                        continue
+                    self.assertEqual(len(targets), 3)
+                    self.assertEqual(len(set(targets)), 3)
+                    self.assertTrue(all(row == neuron.row + 1 for row, _ in targets))
+                self.assertTrue(any(edge.get("wrap") for edge in topology["edges"]))
+
+    def test_layered_requests_can_wrap_in_both_directions(self):
+        cases = (
+            (PyramidalArchitecture, 0, [(1, 1), (2, 0)],
+             [(0, 0), (1, 0), (2, 5), (3, 6)], ((1, 0), (2, 5))),
+            (PyramidalArchitecture, 3, [(1, 4), (1, 3)],
+             [(0, 3), (1, 0), (2, 0)], ((0, 3), (1, 0))),
+            (RhomboidArchitecture, 0, [(1, 1), (2, 1), (3, 0)],
+             [(0, 0), (1, 0), (2, 0), (3, 5)], ((2, 0), (3, 5))),
+            (RhomboidArchitecture, 3, [(1, 4), (1, 3), (2, 6), (2, 5), (3, 5), (3, 4)],
+             [(0, 3), (1, 5), (2, 7), (3, 0)], ((2, 7), (3, 0))),
+        )
+        for architecture_type, input_col, faults, expected_path, wrapped in cases:
+            with self.subTest(architecture=architecture_type.__name__, input_col=input_col):
+                arch = architecture_type(q_required=len(expected_path), total_initial_requests=1)
+                arch.input_cursor = input_col
+                for address in faults:
+                    arch.toggle_neuron_fault(*address)
+                for _ in expected_path:
+                    arch.step_forward()
+                request = arch.all_requests[0]
+                self.assertEqual(request.path, expected_path)
+                self.assertTrue(request.is_pipeline_built())
+                self.assertNotEqual(request.status, RequestStatus.REJECTED)
+                edge = next(edge for edge in arch.get_topology_info()["edges"]
+                            if (edge["from"], edge["to"]) == wrapped)
+                self.assertTrue(edge["wrap"])
+
+    def test_layered_architecture_requires_three_distinct_targets(self):
+        for architecture_type in (PyramidalArchitecture, RhomboidArchitecture):
+            with self.subTest(architecture=architecture_type.__name__):
+                with self.assertRaises(ValueError):
+                    architecture_type(widths=[4, 2])
 
     def test_layered_paths_stay_vertical_after_local_bypass(self):
         for architecture_type in (PyramidalArchitecture, RhomboidArchitecture):
@@ -395,6 +434,9 @@ class TestSimulation(unittest.TestCase):
 
         # Проверка ребер топологии: ни одно ребро не ведет с 5-го слоя на 0-й
         info = torus.get_topology_info()
+        edge_map = {(edge["from"], edge["to"]): edge for edge in info["edges"]}
+        self.assertTrue(edge_map[((0, 0), (1, 5))]["wrap"])
+        self.assertTrue(edge_map[((0, 5), (1, 0))]["wrap"])
         for edge in info["edges"]:
             self.assertNotEqual(
                 (edge["from"][0], edge["to"][0]),
