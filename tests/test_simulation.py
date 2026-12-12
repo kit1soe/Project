@@ -329,7 +329,7 @@ class TestSimulation(unittest.TestCase):
             self.assertEqual(win.timeline_slider.maximum(), 5)
             self.assertIn("Такт: 3", win.lbl_tick.text())
 
-            win.spin_jump.setValue(100)
+            win.spin_jump.setValue(200)  # Два поступления на вход с паузой после выпуска.
             win.btn_jump.click()
             self.assertTrue(win.arch.is_finished())
             self.assertEqual(win.ctrl.state, PlayState.FINISHED)
@@ -361,6 +361,30 @@ class TestSimulation(unittest.TestCase):
             self.assertEqual(win.ctrl.current_tick, 0)
             self.assertEqual(win.timeline_slider.value(), 0)
             self.assertIn("Такт: 0", win.lbl_tick.text())
+
+    def test_gui_repeats_each_input_and_only_reset_redraws_precision(self):
+        with patch("models.random.SystemRandom.randrange", side_effect=[11, 22]), gui_window() as win:
+            win.btn_next.click()
+            first = [r.q_required for r in win.arch.all_requests]
+            win.btn_prev.click()
+            win.btn_next.click()
+            self.assertEqual([r.q_required for r in win.arch.all_requests], first)
+            win.btn_reset.click()
+            self.assertEqual(win.arch.history[0].random_q_seed, 22)
+            win.btn_next.click()
+            self.assertNotEqual([r.q_required for r in win.arch.all_requests], first)
+            request = win.arch.all_requests[0]
+            tooltip = win.canvas.buttons[0, 0].toolTip()
+            self.assertIn(f"q={request.q_required}, звено 1", tooltip)
+            self.assertIn(f"Осталось {request.service_time - 1} из {request.service_time}", tooltip)
+            self.assertEqual(win.kpi_total.text(), "8 / 16")
+            win.btn_end.click()
+            self.assertEqual(win.arch.completed_count, 16)
+            for col in range(8):
+                a, b = [r for r in win.arch.all_requests if r.origin_col == col]
+                self.assertEqual(b.created_at_tick, a.completed_at_tick + 51)
+            seeds = win.analytics.db.execute("SELECT random_q_seed FROM runs ORDER BY run_id")
+            self.assertEqual([row[0] for row in seeds], [11, 22])
 
     def test_gui_configures_arrival_ticks_and_saves_them(self):
         with gui_window() as win:
@@ -403,6 +427,8 @@ class TestSimulation(unittest.TestCase):
             ).fetchone()[0]
             self.assertGreaterEqual(actions, 3)
 
+            win.btn_reset.click()
+            self.assertEqual(win.arch.random_q_seed, 7)
             win.combo_topo.setCurrentIndex(1)
             self.assertEqual(win.arch.generation_start_tick, 4)
             self.assertEqual(win.arch.generation_period, 2)
@@ -773,9 +799,32 @@ with gui_window(Path(sys.argv[1])) as win:
                 self.assertEqual(arch.generation_period, 3 * layers + 3)
                 self.assertFalse(arch.toggle_neuron_fault(layers - 1, 0))
 
+    def test_waiting_counts_towards_lifetime_and_requires_an_output(self):
+        # У второго входа остался один путь через занятый узел [10, 0].
+        for start, waited, expected in ((11, 2, RequestStatus.COMPLETED),
+                                        (3, 10, RequestStatus.COMPLETED),
+                                        (1, 12, RequestStatus.REJECTED)):
+            with self.subTest(start=start):
+                arch = Matrix16Architecture(rows=12, q_required=4, connection_count=2, total_initial_requests=2)
+                arch.toggle_neuron_fault(10, 1)
+                if start > 1:
+                    arch.set_generation_ticks([1, start])
+                arch.fast_forward_to_end()
+                second = arch.all_requests[1]
+                self.assertEqual(second.status, expected)
+                self.assertEqual(second.completed_at_tick, start + 22 - 1)
+                self.assertEqual(second.output_neuron is not None, expected == RequestStatus.COMPLETED)
+                self.assertTrue(all(n.current_request is None for n in arch.all_neurons()))
+                with TemporaryDirectory() as tmp, AnalyticsRecorder(Path(tmp) / "check.sqlite") as db:
+                    db.start_run(arch)
+                    metrics = db.db.execute(
+                        "SELECT service_time,duration_ticks,waiting_ticks FROM request_metrics WHERE request_id=2"
+                    ).fetchone()
+                    self.assertEqual(tuple(metrics), (22, 22, waited))
+
     def test_matrix16_waits_after_exit_and_applies_input_and_total_limits(self):
         limits = [2, 2, 0, 0, 0, 0, 0, 0]
-        for total, columns in ((3, [0, 1, 0]), (5, [0, 1, 0, 1])):
+        for total, columns in ((None, [0, 1, 0, 1]), (3, [0, 1, 0]), (5, [0, 1, 0, 1])):
             with self.subTest(total=total):
                 arch = Matrix16Architecture(q_required=2, total_initial_requests=total, input_request_limits=limits)
                 arch.set_periodic_generation(4, 3)

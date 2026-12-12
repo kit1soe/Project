@@ -947,7 +947,9 @@ class AnalyticsRecorder:
                     duration += 1
             else:
                 reroutes = max(0, len(path) - int(request_data.get("q_required") or 0))
-            waiting = max(0, duration - service_time) if duration is not None and service_time is not None else None
+            waiting = request_data.get("waiting_ticks")
+            if waiting is None and duration is not None and service_time is not None:
+                waiting = max(0, duration - service_time)
             stopped = completed if completed is not None else snapshot.tick
             faulted_nodes = sorted({
                 address for address in path

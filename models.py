@@ -94,6 +94,7 @@ class Request:
         self.q_remaining: int = q_required
         self.service_time: int = 3 * q_required + 2
         self.remaining_service_time: int = self.service_time
+        self.waiting_ticks: int = 0
         self.input_neuron_index = input_neuron_index
         self.origin_col = input_neuron_index[1] if input_neuron_index is not None else None
         self.created_at_tick: int = created_at_tick
@@ -249,6 +250,8 @@ class Neuron:
             "remaining_time": self.remaining_time,
             "ticks_left": self.remaining_time,
             "request_id": self.current_request.id if self.current_request else None,
+            "q_required": self.current_request.q_required if self.current_request else None,
+            "service_time": self.current_request.service_time if self.current_request else None,
             "request_color": self.current_request.color if self.current_request else None,
             "q_stage": self.q_stage,
             "processed_requests_count": self.processed_requests_count,
@@ -283,6 +286,7 @@ class SimulationSnapshot:
     random_q_min: int = 2
     random_q_max: int = 4
     random_q_seed: Optional[int] = None
+    random_q_seed_fixed: bool = False
     random_q_values: List[int] = field(default_factory=list)
     return_to_origin: Optional[bool] = None
 
@@ -326,6 +330,7 @@ class BaseArchitecture(abc.ABC):
         self.random_q_min: int = 2
         self.random_q_max: int = q_required
         self.random_q_seed: Optional[int] = None
+        self.random_q_seed_fixed: bool = False
         self.random_q_values: List[int] = []
 
         self.all_requests: List[Request] = []
@@ -481,6 +486,7 @@ class BaseArchitecture(abc.ABC):
         self.truncate_future()
         log_start = len(self.logs)
         self.random_q_enabled = bool(enabled)
+        self.random_q_seed_fixed = self.random_q_enabled and seed is not None
         self.random_q_min = lower
         self.random_q_max = upper
         if self.random_q_enabled:
@@ -634,6 +640,7 @@ class BaseArchitecture(abc.ABC):
             random_q_min=self.random_q_min,
             random_q_max=self.random_q_max,
             random_q_seed=self.random_q_seed,
+            random_q_seed_fixed=self.random_q_seed_fixed,
             random_q_values=list(self.random_q_values),
             return_to_origin=self.return_to_origin,
         )
@@ -659,6 +666,7 @@ class BaseArchitecture(abc.ABC):
         self.random_q_min = getattr(s, "random_q_min", 2)
         self.random_q_max = getattr(s, "random_q_max", self.q_required)
         self.random_q_seed = getattr(s, "random_q_seed", None)
+        self.random_q_seed_fixed = getattr(s, "random_q_seed_fixed", False)
         self.random_q_values = list(getattr(s, "random_q_values", []))
         if s.return_to_origin is not None:
             self.return_to_origin = s.return_to_origin
@@ -859,8 +867,6 @@ class BaseArchitecture(abc.ABC):
             r for r in self.all_requests
             if r.status == RequestStatus.IN_PROGRESS and self._needs_route_step(r) and r not in new_injected
         ]
-        waiting = set()
-
         for req in active_pipeline_reqs:
             last_pos = req.path[-1]
             last_neuron = self.get_neuron(last_pos)
@@ -884,18 +890,14 @@ class BaseArchitecture(abc.ABC):
 
             if not routed:
                 if self._can_wait_for_route(req, candidates):
-                    waiting.add(req.id)
+                    req.waiting_ticks += 1
                 else:
                     self._reject_at_neuron(req, last_neuron)
 
-        # 3. Потактовый декремент времени обслуживания
-        active_computing_reqs = [
-            r for r in self.all_requests
-            if r.status == RequestStatus.IN_PROGRESS and r.id not in waiting
-        ]
-
-        for req in active_computing_reqs:
-            self._process_request_tick(req)
+        # 3. Такт поступления и ожидание свободного узла входят в срок жизни.
+        for req in self.all_requests:
+            if req.status == RequestStatus.IN_PROGRESS:
+                self._process_request_tick(req)
 
         new_logs = self.logs[cycle_logs_start:]
         self._record_snapshot(new_logs)
@@ -909,10 +911,11 @@ class BaseArchitecture(abc.ABC):
     def _can_wait_for_route(self, request: Request, candidates: List[Tuple[Neuron, str]]) -> bool:
         return False
 
-    def _reject_at_neuron(self, request: Request, neuron: Neuron) -> None:
-        request.mark_rejected(self.current_tick, "Все кандидаты на следующем слое недоступны")
+    def _reject_at_neuron(self, request: Request, neuron: Neuron, reason: str = "") -> None:
+        reason = reason or "Все кандидаты на следующем слое недоступны"
+        request.mark_rejected(self.current_tick, reason)
         self.rejected_count += 1
-        self.log_event("REJECT", f"Заявка #{request.id} отклонена: тупик в {neuron.address}.")
+        self.log_event("REJECT", f"Заявка #{request.id} отклонена в {neuron.address}. {reason}.")
         for address in request.path:
             node = self.get_neuron(address)
             if node is not None and node.current_request is request:
@@ -930,12 +933,21 @@ class BaseArchitecture(abc.ABC):
                 neuron.remaining_time = request.remaining_service_time
 
         if request.remaining_service_time == 0:
-            self._complete_request(request)
+            if self._needs_route_step(request):
+                last = self.get_neuron(request.path[-1])
+                self._reject_at_neuron(request, last, "Время жизни истекло до достижения выхода")
+            else:
+                self._complete_request(request)
 
     def _complete_request(self, request: Request) -> None:
         request.mark_completed(self.current_tick)
         self.completed_count += 1
-        self.log_event("DONE", f"Заявка #{request.id} завершена успешно. Путь: {request.get_path_string()}")
+        duration = self.current_tick - request.created_at_tick + 1
+        self.log_event(
+            "DONE",
+            f"Заявка #{request.id} (q={request.q_required}) завершена за {duration} т., "
+            f"из них в ожидании {request.waiting_ticks} т. Путь: {request.get_path_string()}",
+        )
         self._release_processed_neurons(request, request.path)
 
     def _release_processed_neurons(self, request: Request, path: List[Tuple[int, int]]) -> None:
@@ -984,6 +996,8 @@ class BaseArchitecture(abc.ABC):
         self.history.clear()
         self.scheduled_faults.clear()
         self.reset_topology()
+        if self.random_q_enabled and not self.random_q_seed_fixed:
+            self.set_random_q(True, self.random_q_min, self.random_q_max)
         self._record_snapshot([])
         self.log_event("SYS", "Сброс архитектуры к начальному состоянию.")
 

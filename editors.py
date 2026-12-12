@@ -151,7 +151,7 @@ def edit_formulas(
         label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         default_layout.addRow(titles[key], label)
     if not precision_only:
-        default_layout.addRow("Время обслуживания", QLabel("2*q + 2 + L тактов"))
+        default_layout.addRow("Время жизни", QLabel("2*q + L + 2 тактов, включая ожидание пути"))
     form.addRow(default_group)
 
     variables = "L — число слоёв, i — номер входа, rank — номер среди включённых входов."

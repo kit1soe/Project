@@ -140,13 +140,14 @@ class Matrix16Architecture(ToroidalGridArchitecture):
     MIN_ROWS = 12
     ROWS = 16
     COLS = 8
+    DEFAULT_REQUESTS_PER_INPUT = 2
     DEFAULT_CONNECTION_COUNT = 3
     _EDGE_TYPES = ("primary", "secondary", "tertiary", "fallback")
     requires_output = True
     has_output_neurons = True
 
     def __init__(
-        self, q_required: int = 4, total_initial_requests: int = 6,
+        self, q_required: int = 4, total_initial_requests: Optional[int] = None,
         connection_count: int = DEFAULT_CONNECTION_COUNT,
         return_to_origin: bool = False,
         input_request_limits: Optional[List[int]] = None,
@@ -166,10 +167,13 @@ class Matrix16Architecture(ToroidalGridArchitecture):
         self.widths = list(_widths) if _widths is not None else [self.COLS] * rows
         inputs = self.widths[0]
         if input_request_limits is None:
-            input_request_limits = [total_initial_requests] * inputs
+            limit = self.DEFAULT_REQUESTS_PER_INPUT if total_initial_requests is None else total_initial_requests
+            input_request_limits = [limit] * inputs
         if len(input_request_limits) != inputs or any(limit < 0 for limit in input_request_limits):
             raise ValueError("Требуется неотрицательный лимит для каждого входа")
         self.input_request_limits = tuple(input_request_limits)
+        if total_initial_requests is None:
+            total_initial_requests = sum(self.input_request_limits)
         self.input_precisions = tuple(input_precisions if input_precisions is not None else [None] * inputs)
         self.input_periods = tuple(input_periods if input_periods is not None else [None] * inputs)
         if len(self.input_precisions) != inputs or any(
@@ -189,7 +193,7 @@ class Matrix16Architecture(ToroidalGridArchitecture):
 
     @staticmethod
     def request_duration(q: int, layers: int) -> int:
-        return 2 * q + 2 + layers
+        return 2 * q + layers + 2
 
     @staticmethod
     def default_input_period(layers: int) -> int:
@@ -207,6 +211,15 @@ class Matrix16Architecture(ToroidalGridArchitecture):
     @property
     def input_columns_count(self) -> int:
         return self.widths[0]
+
+    @property
+    def planned_requests(self) -> int:
+        """Квоты работающих входов плюс уже принятые заявки отключённых."""
+        disabled = {n.col for n in self.neurons[0] if not n.input_stream_enabled}
+        count = sum(limit for col, limit in enumerate(self.input_request_limits) if col not in disabled)
+        if disabled:
+            count += sum(req.origin_col in disabled for req in self.all_requests)
+        return min(count, self.total_initial_requests)
 
     def _connection_targets(self, col: int) -> List[Tuple[int, str]]:
         return [
@@ -355,8 +368,8 @@ class Matrix16Architecture(ToroidalGridArchitecture):
         super()._complete_request(request)
         self._clear_request_trace(request)
 
-    def _reject_at_neuron(self, request: Request, neuron: Neuron) -> None:
-        super()._reject_at_neuron(request, neuron)
+    def _reject_at_neuron(self, request: Request, neuron: Neuron, reason: str = "") -> None:
+        super()._reject_at_neuron(request, neuron, reason)
         self._clear_request_trace(request)
 
     def _clear_request_trace(self, request: Request) -> None:
@@ -407,7 +420,7 @@ class ShapedArchitecture(Matrix16Architecture):
 
     def __init__(
         self, widths: Optional[List[int]] = None, q_required: Optional[int] = None,
-        total_initial_requests: int = 4, single_use: bool = False,
+        total_initial_requests: Optional[int] = None, single_use: bool = False,
         return_to_origin: bool = False, generation_ticks: Optional[List[int]] = None, **settings,
     ):
         profile = list(self.DEFAULT_WIDTHS if widths is None else widths)

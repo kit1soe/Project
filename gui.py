@@ -57,6 +57,7 @@ class NeuronButton(QPushButton):
         state: NeuronState = info.get("state", NeuronState.FREE)
         ticks_left: int = info.get("remaining_time", info.get("ticks_left", 0))
         q_stage: int = info.get("q_stage", 0)
+        q = info.get("q_required")
         req_id = info.get("request_id")
         req_color = info.get("request_color")
         trail_color = info.get("trail_color")
@@ -75,15 +76,15 @@ class NeuronButton(QPushButton):
             c = req_color or "#00BCD4"
             # Непрозрачный фон скрывает линии маршрута под текстом.
             bg, fg, hover = QColor(c).darker(240).name(), "#ffffff", ""
-            stage_str = f"·q{q_stage}" if q_stage > 0 else ""
+            precision = f"·q{q}" if q is not None else ""
             if pending_fault:
                 suffix, short = " [ОТЛ.]", "отл."
                 border = "2px dashed #ef5350"
             else:
                 suffix, short = (" [вход откл.]", "откл.") if is_input and not input_enabled else ("", f"T{ticks_left}")
                 border = f"2px solid {c}"
-            status = f"#{req_id}{stage_str} (T:{ticks_left}){suffix}"
-            compact = (f"#{req_id}{stage_str}·{short}", f"#{req_id}·{short}", f"#{req_id}")
+            status = f"#{req_id}{precision} (T:{ticks_left}){suffix}"
+            compact = (f"#{req_id}{precision}·{short}", f"#{req_id}·{short}", f"#{req_id}{precision}", f"#{req_id}")
         elif is_input and not input_enabled:
             status = "Вход отключён"
             bg, fg, border, hover = "#302b1b", "#e8be57", "2px dashed #bb9239", "background-color: #40381e;"
@@ -129,7 +130,8 @@ class NeuronButton(QPushButton):
         else:
             input_text = "Нажмите, чтобы изменить исправность нейрона\n"
         stage = f"звено {q_stage}" if q_stage else "выпуск" if is_output else "передача"
-        current_request = f"#{req_id} ({stage})" if req_id else "нет"
+        current_request = f"#{req_id} (q={q}, {stage})" if req_id else "нет"
+        lifetime = f"Осталось {ticks_left} из {info['service_time']} т.\n" if info.get("service_time") else ""
         self.setToolTip(
             f"Адрес: {self.address}\n"
             f"Состояние: {'Исправен' if is_operational else 'Неисправен'}\n"
@@ -137,7 +139,7 @@ class NeuronButton(QPushButton):
             f"Статус: {state.value}\n"
             f"Отложенная неисправность: {'да' if pending_fault else 'нет'}\n"
             f"Текущая заявка: {current_request}\n"
-            f"Оставшееся время жизни: {ticks_left} т.\n"
+            f"{lifetime}"
             f"Обработано этим узлом: {processed}\n"
             f"Отказов на этом узле: {unprocessed}"
         )
@@ -331,7 +333,6 @@ class MainWindow(QMainWindow):
         self.resize(1260, 760)
         self.setMinimumSize(980, 580)
 
-        self.total_requests: int = 6
         self.shape_settings = {key: ShapeSettings() for key in ("matrix16", "pyramid", "rhombus")}
         self.shape_settings["rhombus"] = ShapeSettings(mirrored=True)
         self.formulas = FormulaSettings()
@@ -339,7 +340,6 @@ class MainWindow(QMainWindow):
         self.return_to_origin: bool = False
 
         self.arch: BaseArchitecture = Matrix16Architecture(
-            total_initial_requests=self.total_requests,
             return_to_origin=self.return_to_origin, formulas=self.formulas,
         )
         self.arch.set_random_q(True, min_q=4, max_q=self.arch.rows)
@@ -445,6 +445,7 @@ class MainWindow(QMainWindow):
         ctrl_bar.addWidget(self.btn_end)
 
         self.btn_reset = QPushButton("Сброс")
+        self.btn_reset.setToolTip("Начать новый прогон с новой последовательностью случайных разрядностей")
         self.btn_reset.clicked.connect(self.ctrl.reset)
         ctrl_bar.addWidget(self.btn_reset)
 
@@ -473,11 +474,13 @@ class MainWindow(QMainWindow):
         params_bar = QHBoxLayout()
         params_bar.setSpacing(8)
 
-        params_bar.addWidget(QLabel("Всего N:"))
+        params_bar.addWidget(QLabel("Общий лимит N:"))
         self.spin_n = QSpinBox()
-        self.spin_n.setRange(1, 24)
-        self.spin_n.setValue(self.total_requests)
-        self.spin_n.valueChanged.connect(self._on_n_changed)
+        self.spin_n.setRange(0, 24)
+        self.spin_n.setSpecialValueText("По входам")
+        self.spin_n.setToolTip("По входам — выполнить все заданные заявки. Число ограничивает их общее количество.")
+        self.spin_n.setKeyboardTracking(False)
+        self.spin_n.valueChanged.connect(self._on_topo_changed)
         params_bar.addWidget(self.spin_n)
 
         params_bar.addWidget(QLabel("Алгоритм:"))
@@ -591,7 +594,7 @@ class MainWindow(QMainWindow):
         self.kpi_fail_rate = QLabel("0.0 %")
         self.kpi_faults = QLabel("0 / 24")
 
-        stats_layout.addWidget(QLabel("Заявок:"), 0, 0)
+        stats_layout.addWidget(QLabel("Поступило:"), 0, 0)
         stats_layout.addWidget(self.kpi_total, 0, 1)
 
         stats_layout.addWidget(QLabel("Активно:"), 0, 2)
@@ -781,13 +784,15 @@ class MainWindow(QMainWindow):
         self.combo_mode.setEnabled(key == "matrix16")
         self.combo_mode.setToolTip("После обхода пирамида и ромб продолжают движение вниз" if key != "matrix16" else "")
         settings = self.input_settings.get(key, {})
-        columns = 8 if key == "matrix16" else profile.inputs
+        columns = Matrix16Architecture.COLS if key == "matrix16" else profile.inputs
         settings = {name: list(values[:columns]) + [None] * max(0, columns - len(values))
                     for name, values in settings.items()}
+        cap = self.spin_n.value() or None
         if "input_request_limits" in settings:
-            settings["input_request_limits"] = [self.total_requests if value is None else value
+            default_limit = cap or Matrix16Architecture.DEFAULT_REQUESTS_PER_INPUT
+            settings["input_request_limits"] = [default_limit if value is None else value
                                                  for value in settings["input_request_limits"]]
-        common = dict(q_required=min(4, profile.layers), total_initial_requests=self.total_requests,
+        common = dict(q_required=min(4, profile.layers), total_initial_requests=cap,
                       connection_count=self.spin_connections.value(), formulas=self.formulas, **settings)
         if key == "matrix16":
             self.arch = Matrix16Architecture(rows=profile.layers, return_to_origin=self.return_to_origin, **common)
@@ -857,13 +862,14 @@ class MainWindow(QMainWindow):
         dialog = QDialog(self)
         dialog.setWindowTitle("Настройки входов")
         layout = QVBoxLayout(dialog)
-        layout.addWidget(QLabel(f"Общий лимит прогона N = {self.total_requests}. Ноль запрещает ввод на этом входе."))
+        cap = self.spin_n.value()
+        layout.addWidget(QLabel("Задайте число заявок на каждом входе. Ноль отключает поступления."))
         layout.addWidget(QLabel("При каждом поступлении q рассчитывается заново. «По формуле» использует общую паузу."))
         fields = QWidget()
         grid = QGridLayout(fields)
         controls = []
         rows = self.arch.rows
-        for column, title in enumerate(("Вход", "Лимит", "Пауза T, т.")):
+        for column, title in enumerate(("Вход", "Заявок", "Пауза T, т.")):
             grid.addWidget(QLabel(title), 0, column)
         for col, (limit, period) in enumerate(zip(
             self.arch.input_request_limits, self.arch.input_periods,
@@ -912,8 +918,11 @@ class MainWindow(QMainWindow):
         layout.addWidget(planned)
 
         def update_planned_count() -> None:
-            count = min(self.total_requests, sum(quota.value() for quota, _ in controls))
-            planned.setText(f"По заданным лимитам заявок в прогоне: до {count}")
+            count = sum(quota.value() for quota, _ in controls)
+            if cap and cap < count:
+                planned.setText(f"Задано {count}, поступит до {cap}. Для всех заявок выберите «По входам» в параметрах.")
+            else:
+                planned.setText(f"Всего заявок при включённых входах: {count}")
 
         for quota, _ in controls:
             quota.valueChanged.connect(update_planned_count)
@@ -925,10 +934,10 @@ class MainWindow(QMainWindow):
         if dialog.exec() == QDialog.Accepted:
             proposed = {"input_request_limits": [quota.value() for quota, _ in controls],
                         "input_periods": [delay.value() or None for _, delay in controls]}
-            inputs_changed = any(values != list(getattr(self.arch, name)) for name, values in proposed.items())
-            if inputs_changed or proposed_formulas != self.formulas:
+            changed = {name: values for name, values in proposed.items() if values != list(getattr(self.arch, name))}
+            if changed or proposed_formulas != self.formulas:
                 self.formulas = proposed_formulas
-                self.input_settings[self.combo_topo.currentData()] = proposed
+                self.input_settings.setdefault(self.combo_topo.currentData(), {}).update(changed)
                 self._on_topo_changed(self.combo_topo.currentIndex())
 
     def _on_speed_changed(self, val: int) -> None:
@@ -945,10 +954,6 @@ class MainWindow(QMainWindow):
             self.analytics.update_run_metadata(generation_start_tick=first, generation_period=period)
         except (sqlite3.Error, OSError) as exc:
             self._report_save_error(exc)
-
-    def _on_n_changed(self, val: int) -> None:
-        self.total_requests = val
-        self._on_topo_changed(self.combo_topo.currentIndex())
 
     def _on_slider_moved(self, val: int) -> None:
         if val != self.arch.current_history_index:
@@ -1036,7 +1041,7 @@ class MainWindow(QMainWindow):
                 control.blockSignals(False)
 
         kpi = self.ctrl.get_kpi()
-        self.kpi_total.setText(str(self.arch.total_initial_requests))
+        self.kpi_total.setText(f"{kpi['total']} / {self.arch.planned_requests}")
         self.kpi_active.setText(str(kpi["active"]))
         self.kpi_completed.setText(str(kpi["completed"]))
         self.kpi_rejected.setText(str(kpi["rejected"]))
