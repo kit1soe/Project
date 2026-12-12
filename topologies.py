@@ -341,8 +341,9 @@ class Matrix16Architecture(ToroidalGridArchitecture):
     def _on_route_built(self, request: Request, last_neuron: Neuron) -> None:
         request.output_neuron = last_neuron.address
         super()._on_route_built(request, last_neuron)
-        destination = f"выхода {last_neuron.address}" if last_neuron.is_output else f"узла {last_neuron.address} в последнем слое"
-        self.log_event("OUTPUT", f"Заявка #{request.id} достигла {destination}.")
+        destination = "выхода" if last_neuron.is_output else "узла нижнего слоя"
+        self.log_event("OUTPUT", f"Заявка #{request.id} достигла {destination} №{last_neuron.col + 1} "
+                                 f"[{last_neuron.row}, {last_neuron.col}].")
 
     def _can_wait_for_route(self, request: Request, candidates: List[Tuple[Neuron, str]]) -> bool:
         return request.is_pipeline_built() and any(

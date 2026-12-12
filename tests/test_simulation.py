@@ -270,16 +270,18 @@ class TestSimulation(unittest.TestCase):
                 self.assertEqual(win.arch.rows, 16)
                 self.assertTrue(win.arch.random_q_enabled)
                 self.assertEqual(win.arch.random_q_max, 16)
-                last = win.arch.get_neuron((15, 0))
-                label = win.canvas.buttons[(15, 0)].text()
-                self.assertEqual(last.is_output, key == "matrix16")
-                self.assertIn("Выход №1" if key == "matrix16" else "[15, 0]", label)
+                role = "Выход" if key == "matrix16" else "Узел"
+                for col, last in enumerate(win.arch.neurons[-1]):
+                    label = win.canvas.buttons[last.address].text().splitlines()
+                    self.assertEqual(last.is_output, key == "matrix16")
+                    self.assertEqual(label[:2], [f"{role} №{col + 1}", f"[15, {col}]"])
             from editors import ShapeSettings
             with patch("gui.edit_shape", return_value=ShapeSettings(21, 10, 2, max_width=15, mirrored=True)):
                 win._edit_shape()
             self.assertEqual(win.arch.rows, 21)
             self.assertEqual(win.arch.widths[:4], [10, 12, 14, 15])
             self.assertEqual(win.arch.widths, win.arch.widths[::-1])
+            self.assertIn("Узел №10\n[20, 9]", win.canvas.buttons[20, 9].text())
             with patch("gui.edit_shape", return_value=ShapeSettings(6, 6, mirrored=True)):
                 win._edit_shape()
             self.assertEqual(win.arch.widths, [6, 7, 8, 8, 7, 6])
@@ -885,6 +887,12 @@ with gui_window(Path(sys.argv[1])) as win:
                 "AND tick IN (18,24) ORDER BY tick", (run_id,)
             ).fetchall()
             self.assertEqual([tuple(row) for row in output_states], [(18, "BUSY"), (24, "FREE")])
+            self.assertIn("выхода №1 [15, 0]", win.log_view.toPlainText())
+            output = win.canvas.buttons[15, 0]
+            self.assertEqual(output.text(), "Выход №1\n[15, 0]\nСвободен")
+            win.timeline_slider.setValue(18)
+            self.assertTrue(output.text().startswith("Выход №1\n[15, 0]\n#1"))
+            win.timeline_slider.setValue(24)
             service_time, duration, reroutes = win.analytics.db.execute(
                 "SELECT service_time,duration_ticks,reroute_count FROM request_metrics WHERE run_id=? "
                 "AND status_code='COMPLETED'", (run_id,)

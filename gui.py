@@ -39,7 +39,6 @@ class NeuronButton(QPushButton):
         self.setCursor(Qt.PointingHandCursor)
         self.setFont(QFont("Segoe UI", 8))
         self.update_view({
-            "address": label,
             "state": NeuronState.FREE,
             "ticks_left": 0,
             "remaining_time": 0,
@@ -67,44 +66,41 @@ class NeuronButton(QPushButton):
         is_input: bool = info.get("is_input", self.address[0] == 0)
         is_output: bool = info.get("is_output", False)
         input_enabled: bool = info.get("input_stream_enabled", True)
-        addr = info.get("address", self.node_label)
-        if isinstance(addr, (tuple, list)) and len(addr) == 2:
-            addr_str = f"[{addr[0]}, {addr[1]}]"
-        else:
-            addr_str = str(addr)
-        if is_output:
-            addr_str = f"Выход №{self.address[1] + 1}"
+        compact = ()
 
         if state == NeuronState.FAULTY:
-            text = f"{addr_str}\nНеисправен"
+            status = "Неисправен"
             bg, fg, border, hover = "#381b1d", "#ef5350", "1px solid #c62828", "background-color: #4a2225;"
         elif state == NeuronState.BUSY:
             c = req_color or "#00BCD4"
+            # Непрозрачный фон скрывает линии маршрута под текстом.
+            bg, fg, hover = QColor(c).darker(240).name(), "#ffffff", ""
             stage_str = f"·q{q_stage}" if q_stage > 0 else ""
             if pending_fault:
-                text = f"{addr_str}\n#{req_id}{stage_str} (T:{ticks_left}) [ОТЛ.]"
-                bg, fg, border, hover = self._hex_to_rgba(c, 0.32), "#ffffff", "2px dashed #ef5350", ""
+                suffix, short = " [ОТЛ.]", "отл."
+                border = "2px dashed #ef5350"
             else:
-                suffix = " [вход откл.]" if is_input and not input_enabled else ""
-                text = f"{addr_str}\n#{req_id}{stage_str} (T:{ticks_left}){suffix}"
-                bg, fg, border, hover = self._hex_to_rgba(c, 0.32), "#ffffff", f"2px solid {c}", ""
+                suffix, short = (" [вход откл.]", "откл.") if is_input and not input_enabled else ("", f"T{ticks_left}")
+                border = f"2px solid {c}"
+            status = f"#{req_id}{stage_str} (T:{ticks_left}){suffix}"
+            compact = (f"#{req_id}{stage_str}·{short}", f"#{req_id}·{short}", f"#{req_id}")
         elif is_input and not input_enabled:
-            text = f"{addr_str}\nВход отключён"
+            status = "Вход отключён"
             bg, fg, border, hover = "#302b1b", "#e8be57", "2px dashed #bb9239", "background-color: #40381e;"
         elif state == NeuronState.EXHAUSTED or has_computed:
             c = trail_color or "#546e7a"
-            text = f"{addr_str}\nЗавершён"
+            status = "Завершён"
             bg, fg, border, hover = self._hex_to_rgba(c, 0.14), "#90a4ae", f"1px solid {self._hex_to_rgba(c, 0.45)}", ""
         elif trail_req_id:
             c = trail_color or "#546e7a"
-            text = f"{addr_str}\nСлед #{trail_req_id}"
+            status = f"След #{trail_req_id}"
             bg, fg, border, hover = self._hex_to_rgba(c, 0.08), "#a0a0a0", f"1px solid {self._hex_to_rgba(c, 0.25)}", f"background-color: {self._hex_to_rgba(c, 0.16)};"
         else:
-            text = f"{addr_str}\nСвободен"
+            status = "Свободен"
             bg, fg, border, hover = "#21252b", "#888888", "1px solid #323842", "background-color: #2c313a; border-color: #525c6a; color: #dcdcdc;"
 
         hover_rule = f"QPushButton:hover {{ {hover} }}" if hover else ""
-        self.setText(text)
+        self._statuses = (status, *compact)
         self.setStyleSheet(f"""
             QPushButton {{
                 background-color: {bg};
@@ -117,6 +113,7 @@ class NeuronButton(QPushButton):
             }}
             {hover_rule}
         """)
+        self._fit_label()
 
         is_operational = info.get("is_operational", state != NeuronState.FAULTY)
         processed = info.get("processed_requests_count", 0)
@@ -134,7 +131,7 @@ class NeuronButton(QPushButton):
         stage = f"звено {q_stage}" if q_stage else "выпуск" if is_output else "передача"
         current_request = f"#{req_id} ({stage})" if req_id else "нет"
         self.setToolTip(
-            f"Адрес: {addr}\n"
+            f"Адрес: {self.address}\n"
             f"Состояние: {'Исправен' if is_operational else 'Неисправен'}\n"
             f"{input_text}"
             f"Статус: {state.value}\n"
@@ -144,6 +141,20 @@ class NeuronButton(QPushButton):
             f"Обработано этим узлом: {processed}\n"
             f"Отказов на этом узле: {unprocessed}"
         )
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if len(self._statuses) > 1:
+            self._fit_label()
+
+    def _fit_label(self) -> None:
+        # Номер и адрес видны всегда. Подробности заявки доступны в подсказке.
+        status = self._statuses[0]
+        if len(self._statuses) > 1:
+            metrics = self.fontMetrics()
+            status = next((s for s in self._statuses if metrics.horizontalAdvance(s) <= self.width() - 6),
+                          self._statuses[-1])
+        self.setText(f"{self.node_label}\n{status}")
 
     @staticmethod
     def _hex_to_rgba(hex_code: str, alpha: float) -> str:
@@ -190,7 +201,7 @@ class TopologyCanvasWidget(QWidget):
         self.node_positions.clear()
 
         topo = self.ctrl.arch.get_topology_info()
-        self.setMinimumSize(max(540, topo["cols"] * 64 + 48), topo["rows"] * 48 + 44)
+        self.setMinimumSize(max(540, topo["cols"] * 66 + 48), topo["rows"] * 48 + 44)
         self.nodes_data = topo.get("nodes", [])
         self.edges_data = topo.get("edges", [])
 
@@ -198,6 +209,10 @@ class TopologyCanvasWidget(QWidget):
         for node in self.nodes_data:
             addr = node["address"]
             label = node.get("label", f"[{addr[0]}, {addr[1]}]")
+            if node.get("is_output"):
+                label = f"Выход №{node['output_index']}\n{label}"
+            elif node["row"] == topo["rows"] - 1:
+                label = f"Узел №{node['col'] + 1}\n{label}"
             btn = NeuronButton(address=addr, label=label, parent=self)
             if node.get("is_output"):
                 btn.setCursor(Qt.ArrowCursor)
@@ -225,7 +240,6 @@ class TopologyCanvasWidget(QWidget):
         avail_h = max(100, h - 2 * pad_y)
 
         btn_w = min(90, avail_w // self.ctrl.arch.cols - 6)
-        btn_h = 40
 
         self.node_positions.clear()
         for node in self.nodes_data:
@@ -235,6 +249,10 @@ class TopologyCanvasWidget(QWidget):
 
             px = int(pad_x + nx * avail_w)
             py = int(pad_y + ny * avail_h)
+            # Дополнительная строка номера занимает часть нижнего поля холста.
+            extra = 14 if node["row"] == self.ctrl.arch.rows - 1 else 0
+            btn_h = 40 + extra
+            py += extra // 2
             self.node_positions[addr] = QPoint(px, py)
 
             btn = self.buttons.get(addr)
