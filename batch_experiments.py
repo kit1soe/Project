@@ -156,7 +156,7 @@ def run_single(
         if request.status.name == "COMPLETED"
     ]
     durations = [
-        float(request.completed_at_tick - request.created_at_tick)
+        float(request.completed_at_tick - request.created_at_tick + int(architecture.requires_output))
         for request in requests
         if request.completed_at_tick is not None
         and request.status.name == "COMPLETED"
@@ -256,17 +256,19 @@ def _write_csv(rows: list[dict[str, object]], path: Path) -> None:
 
 
 def _svg_plot(rows: list[dict[str, object]], *, title: str) -> str:
-    grouped: dict[str, dict[int, float]] = defaultdict(dict)
-    fault_values = sorted({int(row["failure_count"]) for row in rows})
+    grouped = defaultdict(lambda: defaultdict(list))
     for row in rows:
+        if row.get("timed_out"):
+            continue
         label = str(row["topology"])
-        grouped[label][int(row["failure_count"])] = float(row["rejection_probability"])
+        grouped[label][int(row["failure_count"])].append(float(row["rejection_probability"]))
+    fault_values = sorted({fault for series in grouped.values() for fault in series})
 
     width, height = 900, 360
     left, right, top, bottom = 70, 25, 45, 55
     plot_w, plot_h = width - left - right, height - top - bottom
     x_max = max(fault_values or [1])
-    y_max = max(1.0, max((value for series in grouped.values() for value in series.values()), default=0.0))
+    y_max = 1.0
     colors = ["#00bcd4", "#ffca28", "#66bb6a", "#ef5350", "#ab47bc", "#ff7043", "#8d6e63", "#26a69a", "#5c6bc0"]
 
     def point(fault: int, value: float) -> tuple[float, float]:
@@ -291,7 +293,7 @@ def _svg_plot(rows: list[dict[str, object]], *, title: str) -> str:
         y = top + plot_h - fraction * plot_h
         parts.append(f'<text x="{left-8}" y="{y+4:.1f}" fill="#90a4ae" text-anchor="end" font-size="11">{fraction*y_max:.2f}</text>')
     for index, (label, series) in enumerate(sorted(grouped.items())):
-        coords = [point(fault, series[fault]) for fault in fault_values if fault in series]
+        coords = [point(fault, sum(values) / len(values)) for fault, values in sorted(series.items())]
         if not coords:
             continue
         points = " ".join(f"{x:.1f},{y:.1f}" for x, y in coords)
@@ -339,7 +341,7 @@ th,td{border:1px solid #303b49;padding:4px 6px;white-space:nowrap}
 th{position:sticky;top:0;background:#161d26}
 </style>
 <h1>Пакетные эксперименты НС АЦП</h1>
-<p>Вероятность отказа: число отклонённых заявок / число сгенерированных заявок.</p>
+<p>Вероятность отказа равна числу отклонённых заявок, делённому на число сгенерированных. Графики показывают среднее по завершённым повторам.</p>
 """ + "".join(sections) + table
     path.write_text(content, encoding="utf-8")
 

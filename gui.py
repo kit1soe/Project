@@ -1,32 +1,32 @@
 """
 Интерфейс самомаршрутизации НС АЦП на PySide6.
-Поддерживает переключение девяти вариантов топологий, пошаговую историю,
+Поддерживает переключение топологий, пошаговую историю,
 настройку потока заявок и моделирование случайных отказов нейронов.
 Отрисовывает граф возможных путей (сплошные и пунктирные линии) и активные маршруты.
 """
 
 from __future__ import annotations
+from html import escape
+import random
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from PySide6.QtCore import Qt, QTimer, QPoint, QRectF, QPointF
-from PySide6.QtGui import QFont, QPainter, QPen, QColor, QBrush
+from PySide6.QtCore import Qt, QTimer, QPoint
+from PySide6.QtGui import QFont, QPainter, QPen, QColor
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QPushButton, QLabel, QSpinBox, QDoubleSpinBox, QComboBox, QCheckBox,
-    QTextEdit, QSlider, QSplitter, QTabWidget, QTableWidget, QTableWidgetItem,
-    QHeaderView, QAbstractItemView
+    QTextEdit, QSlider, QSplitter, QTabWidget, QScrollArea, QDialog, QDialogButtonBox
 )
 
-from models import (
-    NeuronState, RequestStatus, PlayState,
-    BaseArchitecture, ToroidalGridArchitecture, RhomboidArchitecture,
-    PyramidalArchitecture, Star8Architecture,
-    HoneycombPipelineArchitecture, SymmetricStar8Architecture,
-    Funnel8Architecture, ChordalFunnel8Architecture
-)
+from models import BaseArchitecture, NeuronState, PlayState, RequestStatus
+from topologies import Matrix16Architecture, PyramidalArchitecture, RhomboidArchitecture
 from controller import SimulationController
 from analytics_db import AnalyticsRecorder
+from archive_view import AnalyticsPanel
+from editors import ShapeSettings, edit_formulas, edit_shape
+from formulas import FormulaSettings
 
 
 class NeuronButton(QPushButton):
@@ -52,6 +52,9 @@ class NeuronButton(QPushButton):
         })
 
     def update_view(self, info: Dict[str, Any]) -> None:
+        if getattr(self, "_last_info", None) == info:
+            return
+        self._last_info = info
         state: NeuronState = info.get("state", NeuronState.FREE)
         ticks_left: int = info.get("remaining_time", info.get("ticks_left", 0))
         q_stage: int = info.get("q_stage", 0)
@@ -62,12 +65,15 @@ class NeuronButton(QPushButton):
         has_computed: bool = info.get("has_computed", False)
         pending_fault: bool = info.get("pending_fault", False)
         is_input: bool = info.get("is_input", self.address[0] == 0)
+        is_output: bool = info.get("is_output", False)
         input_enabled: bool = info.get("input_stream_enabled", True)
         addr = info.get("address", self.node_label)
         if isinstance(addr, (tuple, list)) and len(addr) == 2:
             addr_str = f"[{addr[0]}, {addr[1]}]"
         else:
             addr_str = str(addr)
+        if is_output:
+            addr_str = f"Выход №{self.address[1] + 1}"
 
         if state == NeuronState.FAULTY:
             text = f"{addr_str}\nНеисправен"
@@ -87,8 +93,7 @@ class NeuronButton(QPushButton):
             bg, fg, border, hover = "#302b1b", "#e8be57", "2px dashed #bb9239", "background-color: #40381e;"
         elif state == NeuronState.EXHAUSTED or has_computed:
             c = trail_color or "#546e7a"
-            tag = f"Готов #{trail_req_id}" if trail_req_id else "Готов"
-            text = f"{addr_str}\n{tag}"
+            text = f"{addr_str}\nЗавершён"
             bg, fg, border, hover = self._hex_to_rgba(c, 0.14), "#90a4ae", f"1px solid {self._hex_to_rgba(c, 0.45)}", ""
         elif trail_req_id:
             c = trail_color or "#546e7a"
@@ -117,18 +122,24 @@ class NeuronButton(QPushButton):
         processed = info.get("processed_requests_count", 0)
         unprocessed = info.get("unprocessed_requests_count", 0)
 
-        input_text = (
-            f"Входной поток: {'включён' if input_enabled else 'отключён'}\n"
-            "Нажмите, чтобы изменить состояние входа\n"
-            if is_input else "Нажмите, чтобы изменить исправность нейрона\n"
-        )
+        if is_input:
+            input_text = (
+                f"Входной поток: {'включён' if input_enabled else 'отключён'}\n"
+                "Нажмите, чтобы изменить состояние входа\n"
+            )
+        elif is_output:
+            input_text = f"Индекс выхода: {self.address[1] + 1} · защищён от неисправностей\n"
+        else:
+            input_text = "Нажмите, чтобы изменить исправность нейрона\n"
+        stage = f"звено {q_stage}" if q_stage else "выпуск" if is_output else "передача"
+        current_request = f"#{req_id} ({stage})" if req_id else "нет"
         self.setToolTip(
             f"Адрес: {addr}\n"
             f"Состояние: {'Исправен' if is_operational else 'Неисправен'}\n"
             f"{input_text}"
             f"Статус: {state.value}\n"
             f"Отложенная неисправность: {'да' if pending_fault else 'нет'}\n"
-            f"Текущая заявка: #{req_id if req_id else 'нет'} (звено {q_stage})\n"
+            f"Текущая заявка: {current_request}\n"
             f"Оставшееся время жизни: {ticks_left} т.\n"
             f"Обработано этим узлом: {processed}\n"
             f"Отказов на этом узле: {unprocessed}"
@@ -162,7 +173,6 @@ class TopologyCanvasWidget(QWidget):
         self.nodes_data: List[Dict[str, Any]] = []
         self.edges_data: List[Dict[str, Any]] = []
         self.node_positions: Dict[Tuple[int, int], QPoint] = {}
-        self.topo_type: str = "toroidal_grid"
         self.setMinimumSize(540, 440)
         self.rebuild_canvas()
 
@@ -180,7 +190,7 @@ class TopologyCanvasWidget(QWidget):
         self.node_positions.clear()
 
         topo = self.ctrl.arch.get_topology_info()
-        self.topo_type = topo.get("type", "toroidal_grid")
+        self.setMinimumSize(max(540, topo["cols"] * 64 + 48), topo["rows"] * 48 + 44)
         self.nodes_data = topo.get("nodes", [])
         self.edges_data = topo.get("edges", [])
 
@@ -189,7 +199,10 @@ class TopologyCanvasWidget(QWidget):
             addr = node["address"]
             label = node.get("label", f"[{addr[0]}, {addr[1]}]")
             btn = NeuronButton(address=addr, label=label, parent=self)
-            btn.clicked.connect(lambda ch=False, a=addr: self.ctrl.toggle_fault(a[0], a[1]))
+            if node.get("is_output"):
+                btn.setCursor(Qt.ArrowCursor)
+            else:
+                btn.clicked.connect(lambda ch=False, a=addr: self.ctrl.toggle_fault(a[0], a[1]))
             btn.show()
             self.buttons[addr] = btn
 
@@ -211,15 +224,8 @@ class TopologyCanvasWidget(QWidget):
         avail_w = max(100, w - 2 * pad_x)
         avail_h = max(100, h - 2 * pad_y)
 
-        if self.topo_type in ("star8", "sym_star8"):
-            btn_w = min(56, max(44, int(avail_w * 0.065)))
-            btn_h = min(36, max(28, int(avail_h * 0.050)))
-        elif self.topo_type in ("honeycomb", "funnel8", "chordal_funnel8"):
-            btn_w = min(68, max(46, int(avail_w * 0.085)))
-            btn_h = min(38, max(28, int(avail_h * 0.055)))
-        else:
-            btn_w = min(76, max(54, int(avail_w * 0.11)))
-            btn_h = min(42, max(32, int(avail_h * 0.06)))
+        btn_w = min(90, avail_w // self.ctrl.arch.cols - 6)
+        btn_h = 40
 
         self.node_positions.clear()
         for node in self.nodes_data:
@@ -240,24 +246,6 @@ class TopologyCanvasWidget(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
 
-        # 1. Если это Star-8 или Sym-Star8: капсула вокруг центральных узлов
-        if self.topo_type in ("star8", "sym_star8"):
-            input_pts = [self.node_positions[addr] for addr in self.node_positions if addr[0] == 0]
-            if input_pts:
-                btn = next(iter(self.buttons.values()), None)
-                bw = btn.width() if btn else 54
-                bh = btn.height() if btn else 34
-                min_x = min(p.x() for p in input_pts) - bw // 2 - 8
-                max_x = max(p.x() for p in input_pts) + bw // 2 + 8
-                min_y = min(p.y() for p in input_pts) - bh // 2 - 6
-                max_y = max(p.y() for p in input_pts) + bh // 2 + 6
-                capsule_rect = QRectF(min_x, min_y, max_x - min_x, max_y - min_y)
-
-                painter.setPen(QPen(QColor("#546e7a"), 1.5))
-                painter.setBrush(QBrush(QColor(33, 40, 52, 180)))
-                painter.drawRoundedRect(capsule_rect, 10, 10)
-
-        # 2. Отрисовка связей (edges)
         for edge in self.edges_data:
             p1 = self.node_positions.get(edge["from"])
             p2 = self.node_positions.get(edge["to"])
@@ -276,10 +264,12 @@ class TopologyCanvasWidget(QWidget):
 
             if kind == "primary":
                 pen = QPen(color, 2.2, Qt.SolidLine)
-            elif kind == "secondary" or kind == "lateral":
+            elif kind == "secondary":
                 pen = QPen(color, 1.4, Qt.DashLine)
-            elif kind == "tertiary" or kind == "fallback":
+            elif kind == "tertiary":
                 pen = QPen(color, 1.0, Qt.DotLine)
+            elif kind == "fallback":
+                pen = QPen(color, 1.0, Qt.DashDotLine)
             else:
                 pen = QPen(color, 1.2, Qt.DashLine)
 
@@ -316,395 +306,28 @@ class TopologyCanvasWidget(QWidget):
         self.update()
 
 
-class AnalyticsLineChart(QWidget):
-    """Small dependency-free line chart for live simulation metrics."""
-
-    def __init__(self, parent: Optional[QWidget] = None):
-        super().__init__(parent)
-        self.series: List[Tuple[str, List[float], str]] = []
-        self.labels: List[str] = []
-        self.setMinimumHeight(250)
-
-    def set_data(self, labels: List[str], series: List[Tuple[str, List[float], str]]) -> None:
-        self.labels = labels
-        self.series = series
-        self.update()
-
-    def paintEvent(self, event) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.fillRect(self.rect(), QColor("#1a1a1a"))
-        chart = self.rect().adjusted(52, 34, -22, -34)
-        all_values = [value for _, values, _ in self.series for value in values]
-        if not all_values or chart.width() <= 0 or chart.height() <= 0:
-            painter.setPen(QColor("#8b949e"))
-            painter.drawText(chart, Qt.AlignCenter, "Пока нет тактов для графика")
-            return
-
-        maximum = max(1.0, max(all_values))
-        painter.setPen(QPen(QColor("#323842"), 1))
-        for step in range(5):
-            y = chart.bottom() - int(chart.height() * step / 4)
-            painter.drawLine(chart.left(), y, chart.right(), y)
-            painter.setPen(QColor("#90a4ae"))
-            painter.drawText(4, y - 8, 42, 18, Qt.AlignRight, str(int(maximum * step / 4)))
-            painter.setPen(QPen(QColor("#323842"), 1))
-        painter.drawRect(chart)
-
-        point_count = max((len(values) for _, values, _ in self.series), default=0)
-        for name, values, color in self.series:
-            if not values:
-                continue
-            points: List[QPointF] = []
-            for index, value in enumerate(values):
-                x = chart.left() if point_count <= 1 else chart.left() + chart.width() * index / (point_count - 1)
-                y = chart.bottom() - chart.height() * float(value) / maximum
-                points.append(QPointF(x, y))
-            pen = QPen(QColor(color), 2.0)
-            painter.setPen(pen)
-            for previous, current in zip(points, points[1:]):
-                painter.drawLine(previous, current)
-            painter.setBrush(QColor(color))
-            for point in points:
-                painter.drawEllipse(point, 3.0, 3.0)
-
-        painter.setFont(QFont("Segoe UI", 8))
-        legend_x = chart.left()
-        for name, _, color in self.series:
-            painter.setPen(QColor(color))
-            painter.drawText(legend_x, 18, 120, 16, Qt.AlignLeft, f"● {name}")
-            legend_x += 118
-        if self.labels:
-            painter.setPen(QColor("#90a4ae"))
-            painter.drawText(chart.left(), self.height() - 20, 120, 16, Qt.AlignLeft, self.labels[0])
-            painter.drawText(chart.right() - 120, self.height() - 20, 120, 16, Qt.AlignRight, self.labels[-1])
-
-
-class AnalyticsBarChart(QWidget):
-    """Bar chart for event and outcome distributions."""
-
-    def __init__(self, parent: Optional[QWidget] = None):
-        super().__init__(parent)
-        self.values: List[Tuple[str, int]] = []
-        self.setMinimumHeight(250)
-
-    def set_data(self, values: List[Tuple[str, int]]) -> None:
-        self.values = values
-        self.update()
-
-    def paintEvent(self, event) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.fillRect(self.rect(), QColor("#1a1a1a"))
-        chart = self.rect().adjusted(50, 22, -20, -46)
-        if not self.values:
-            painter.setPen(QColor("#8b949e"))
-            painter.drawText(chart, Qt.AlignCenter, "Пока нет событий")
-            return
-        maximum = max(1, max(value for _, value in self.values))
-        slot = chart.width() / max(1, len(self.values))
-        for index, (label, value) in enumerate(self.values):
-            bar_width = max(8.0, slot * 0.62)
-            x = chart.left() + index * slot + (slot - bar_width) / 2
-            bar_height = chart.height() * value / maximum
-            y = chart.bottom() - bar_height
-            painter.setBrush(QColor("#4fc3f7" if index % 2 == 0 else "#ab47bc"))
-            painter.setPen(Qt.NoPen)
-            painter.drawRoundedRect(x, y, bar_width, bar_height, 4, 4)
-            painter.setPen(QColor("#d7e3ea"))
-            painter.drawText(int(x), int(y) - 20, int(bar_width), 16, Qt.AlignHCenter, str(value))
-            painter.setPen(QColor("#9aa6b2"))
-            painter.drawText(int(x - 10), chart.bottom() + 8, int(bar_width + 20), 30, Qt.AlignHCenter, label)
-        painter.setPen(QPen(QColor("#323842"), 1))
-        painter.drawRect(chart)
-
-
-class AnalyticsHeatmap(QWidget):
-    """Current neuron state map backed by the detailed SQLite snapshots."""
-
-    COLORS = {
-        "FAULTY": QColor("#381b1d"),
-        "BUSY": QColor("#006064"),
-        "EXHAUSTED": QColor("#546e7a"),
-        "FREE": QColor("#21252b"),
-    }
-
-    def __init__(self, parent: Optional[QWidget] = None):
-        super().__init__(parent)
-        self.neurons: List[Dict[str, Any]] = []
-        self.setMinimumHeight(250)
-
-    def set_data(self, neurons: List[Dict[str, Any]]) -> None:
-        self.neurons = neurons
-        self.update()
-
-    def paintEvent(self, event) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.fillRect(self.rect(), QColor("#1a1a1a"))
-        if not self.neurons:
-            painter.setPen(QColor("#8b949e"))
-            painter.drawText(self.rect(), Qt.AlignCenter, "Нет состояния нейронов")
-            return
-
-        max_row = max(int(node["row"]) for node in self.neurons)
-        max_col = max(int(node["col"]) for node in self.neurons)
-        chart = self.rect().adjusted(30, 24, -24, -34)
-        cell_w = min(76.0, max(28.0, chart.width() / (max_col + 1)))
-        cell_h = min(48.0, max(28.0, chart.height() / (max_row + 1)))
-        grid_w = cell_w * (max_col + 1)
-        grid_h = cell_h * (max_row + 1)
-        origin_x = chart.left() + max(0.0, (chart.width() - grid_w) / 2)
-        origin_y = chart.top() + max(0.0, (chart.height() - grid_h) / 2)
-
-        painter.setFont(QFont("Segoe UI", 7))
-        for node in self.neurons:
-            row = int(node["row"])
-            col = int(node["col"])
-            state_code = str(node.get("state_code") or "FREE")
-            x = origin_x + col * cell_w + 2
-            y = origin_y + row * cell_h + 2
-            color = self.COLORS.get(state_code, self.COLORS["FREE"])
-            if row == 0 and not node.get("input_stream_enabled", True):
-                color = QColor("#5b4a20")
-            painter.setBrush(color)
-            painter.setPen(QPen(QColor("#ef5350") if node.get("pending_fault") else QColor("#58636f"), 2 if node.get("pending_fault") else 1))
-            painter.drawRoundedRect(x, y, cell_w - 4, cell_h - 4, 4, 4)
-            painter.setPen(QColor("#e6edf3"))
-            painter.drawText(int(x), int(y + cell_h / 2 - 8), int(cell_w - 4), 16, Qt.AlignCenter, f"{row},{col}")
-            count = int(node.get("processed_requests_count") or 0)
-            if count:
-                painter.setPen(QColor("#9be9a8"))
-                painter.drawText(int(x), int(y + cell_h - 16), int(cell_w - 4), 14, Qt.AlignCenter, f"Σ {count}")
-
-        painter.setPen(QColor("#9aa6b2"))
-        painter.drawText(8, self.height() - 16, self.width() - 16, 16, Qt.AlignCenter, "красный — сбой · бирюзовый — занят · серый — завершён · тёмный — свободен")
-
-
-class AnalyticsPanel(QWidget):
-    """Persistent experiment archive and charts for the whole SQLite history."""
-
-    def __init__(self, recorder: AnalyticsRecorder, parent: Optional[QWidget] = None):
-        super().__init__(parent)
-        self.recorder = recorder
-        self._archive_rows: Optional[List[Tuple[str, ...]]] = None
-        self._experiment_rows: Optional[List[Tuple[str, ...]]] = None
-        self._init_ui()
-
-    def _init_ui(self) -> None:
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(8)
-
-        header = QHBoxLayout()
-        header.addWidget(QLabel("Запуск для анализа:"))
-        self.combo_run = QComboBox()
-        self.combo_run.currentIndexChanged.connect(self.refresh)
-        header.addWidget(self.combo_run, 2)
-        self.lbl_path = QLabel(str(self.recorder.db_path))
-        self.lbl_path.setStyleSheet("color: #90a4ae; font-size: 8pt;")
-        header.addWidget(self.lbl_path, 2)
-        self.btn_refresh = QPushButton("Обновить")
-        self.btn_refresh.clicked.connect(self.refresh)
-        header.addWidget(self.btn_refresh)
-        self.btn_export = QPushButton("Экспорт CSV")
-        self.btn_export.clicked.connect(self._export_csv)
-        header.addWidget(self.btn_export)
-        self.btn_report = QPushButton("Полный отчёт")
-        self.btn_report.clicked.connect(self._open_report)
-        header.addWidget(self.btn_report)
-        layout.addLayout(header)
-
-        self.lbl_run = QLabel("Запуск: —")
-        self.lbl_run.setStyleSheet("color: #4fc3f7; font-weight: bold; padding: 2px;")
-        layout.addWidget(self.lbl_run)
-        self.summary = QLabel()
-        self.summary.setStyleSheet("color: #dcdcdc; padding: 4px;")
-        self.summary.setWordWrap(True)
-        layout.addWidget(self.summary)
-
-        self.tabs = QTabWidget()
-        self.metrics_chart = AnalyticsLineChart()
-        self.events_chart = AnalyticsBarChart()
-        self.heatmap = AnalyticsHeatmap()
-        self.archive_table = QTableWidget(0, 10)
-        self.archive_table.setHorizontalHeaderLabels([
-            "Run", "Архитектура", "Режим отказов", "Заявки", "Готово", "Отказ",
-            "Успех", "Среднее T", "P95 T", "Сбоев",
-        ])
-        self.archive_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.archive_table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.archive_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-        self.archive_table.horizontalHeader().setStretchLastSection(True)
-        self.experiments_table = QTableWidget(0, 8)
-        self.experiments_table.setHorizontalHeaderLabels([
-            "ID", "Архитектура", "Ширины слоёв", "Отключённые входы",
-            "Завершено", "Отказано", "Неисправно", "Файл лога",
-        ])
-        self.experiments_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.experiments_table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.experiments_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-        self.experiments_table.horizontalHeader().setStretchLastSection(True)
-        self.tabs.addTab(self.metrics_chart, "Метрики по тактам")
-        self.tabs.addTab(self.events_chart, "События")
-        self.tabs.addTab(self.heatmap, "Нейроны")
-        self.tabs.addTab(self.archive_table, "Архив экспериментов")
-        self.tabs.addTab(self.experiments_table, "Таблица экспериментов")
-        layout.addWidget(self.tabs, 1)
-
-        self.lbl_status = QLabel()
-        self.lbl_status.setStyleSheet("color: #90a4ae; font-size: 8pt;")
-        layout.addWidget(self.lbl_status)
-
-    def _selected_run_id(self) -> Optional[int]:
-        value = self.combo_run.currentData()
-        return int(value) if value is not None else self.recorder.run_id
-
-    def refresh(self) -> None:
-        runs = self.recorder.list_runs()
-        selected = self._selected_run_id()
-        self.combo_run.blockSignals(True)
-        self.combo_run.clear()
-        for run in runs:
-            label = run.get("experiment_name") or run.get("architecture") or "run"
-            self.combo_run.addItem(f"#{run['run_id']} · {label}", run["run_id"])
-        if selected is not None:
-            index = self.combo_run.findData(selected)
-            if index >= 0:
-                self.combo_run.setCurrentIndex(index)
-        self.combo_run.blockSignals(False)
-
-        run_id = self._selected_run_id()
-        summary = self.recorder.get_run_summary(run_id)
-        if not summary:
-            self.lbl_run.setText("Запуск: —")
-            self.summary.setText("Нет записанных данных")
-            return
-        metric = summary.get("current_metrics", {})
-        self.lbl_run.setText(f"Запуск #{summary['run_id']} · {summary['architecture']}")
-        self.summary.setText(
-            f"Заявки: {metric.get('total_generated', summary['requests'])} · "
-            f"готово: {metric.get('completed', summary['completed'])} · "
-            f"отказано: {metric.get('rejected', summary['rejected'])} · "
-            f"успех: {float(metric.get('success_rate', 0.0)):.1f}% · "
-            f"среднее время: {metric.get('mean_duration_ticks', '—')} т. · "
-            f"P95: {metric.get('p95_duration_ticks', '—')} т. · "
-            f"сбоев: {metric.get('unique_faulty_neurons', 0)} · "
-            f"заявок через сбойные узлы: {metric.get('completed_with_faults', 0)}"
-        )
-
-        metrics = self.recorder.get_tick_metrics(run_id)
-        labels = [f"#{row['history_index']} · t{row['tick']}" for row in metrics]
-        self.metrics_chart.set_data(
-            labels,
-            [
-                ("активно", [row.get("active_count") or 0 for row in metrics], "#4fc3f7"),
-                ("сгенерировано", [row.get("total_generated") or 0 for row in metrics], "#ffca28"),
-                ("завершено", [row.get("completed_count") or 0 for row in metrics], "#66bb6a"),
-                ("отказано", [row.get("rejected_count") or 0 for row in metrics], "#ef5350"),
-            ],
-        )
-        self.events_chart.set_data(self.recorder.get_event_counts(run_id))
-        self.heatmap.set_data(self.recorder.get_neuron_heatmap(run_id))
-        self._refresh_archive(runs)
-        self._refresh_experiments(self.recorder.list_experiments())
-        self.lbl_status.setText(f"Архив содержит {len(runs)} запусков; данные загружены из SQLite")
-
-    def _refresh_archive(self, runs: List[Dict[str, Any]]) -> None:
-        rows = []
-        for run in runs:
-            values = [
-                run.get("run_id"),
-                run.get("experiment_name") or run.get("architecture"),
-                run.get("failure_mode") or "none",
-                run.get("total_generated") or 0,
-                run.get("completed") or 0,
-                run.get("rejected") or 0,
-                f"{float(run.get('success_rate') or 0):.1f}%",
-                run.get("mean_duration_ticks") if run.get("mean_duration_ticks") is not None else "—",
-                run.get("p95_duration_ticks") if run.get("p95_duration_ticks") is not None else "—",
-                run.get("unique_faulty_neurons") or 0,
-            ]
-            rows.append(tuple(str(value) for value in values))
-        if rows != self._archive_rows:
-            self._update_table(self.archive_table, rows)
-            self._archive_rows = rows
-
-    def _refresh_experiments(self, experiments: List[Dict[str, Any]]) -> None:
-        fields = (
-            "id", "architecture_type", "r_width", "number_of_disconnected_input_streams",
-            "number_of_application_completed", "number_of_application_dropped",
-            "number_of_malfunctioning_neurons", "name_file_log",
-        )
-        rows = [
-            tuple("—" if experiment.get(field) is None else str(experiment[field]) for field in fields)
-            for experiment in experiments
-        ]
-        if rows != self._experiment_rows:
-            self._update_table(self.experiments_table, rows)
-            self._experiment_rows = rows
-
-    @staticmethod
-    def _update_table(table: QTableWidget, rows: List[Tuple[str, ...]]) -> None:
-        """Обновить изменённые ячейки без пересчёта ширины после каждой из них."""
-        header = table.horizontalHeader()
-        updates_enabled = table.updatesEnabled()
-        table.setUpdatesEnabled(False)
-        header.setSectionResizeMode(QHeaderView.Fixed)
-        try:
-            table.setRowCount(len(rows))
-            for row_index, values in enumerate(rows):
-                for column, value in enumerate(values):
-                    item = table.item(row_index, column)
-                    if item is None:
-                        table.setItem(row_index, column, QTableWidgetItem(value))
-                    elif item.text() != value:
-                        item.setText(value)
-        finally:
-            header.setSectionResizeMode(QHeaderView.ResizeToContents)
-            table.setUpdatesEnabled(updates_enabled)
-
-    def _export_csv(self) -> None:
-        run_id = self._selected_run_id()
-        if run_id is None:
-            return
-        output = self.recorder.db_path.parent / "csv" / f"run_{run_id}"
-        paths = self.recorder.export_csv(output, run_id)
-        self.lbl_status.setText(f"CSV сохранён: {output} ({len(paths)} файлов)")
-
-    def _open_report(self) -> None:
-        from analytics_report import generate_report
-        import webbrowser
-        path = generate_report(self.recorder.db_path)
-        webbrowser.open(path.resolve().as_uri())
-        self.lbl_status.setText(f"Открыт полный отчёт: {path}")
-
-
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Симулятор НС АЦП — Мульти-топологическая среда")
+        self.setWindowTitle("Симулятор НС АЦП")
         self.resize(1260, 760)
         self.setMinimumSize(980, 580)
 
-        self.q_required: int = 4
         self.total_requests: int = 6
-        self.return_to_origin: bool = True
+        self.shape_settings = {key: ShapeSettings() for key in ("matrix16", "pyramid", "rhombus")}
+        self.shape_settings["rhombus"] = ShapeSettings(mirrored=True)
+        self.formulas = FormulaSettings()
+        self.input_settings: dict[str, dict[str, list]] = {}
+        self.return_to_origin: bool = False
 
-        # Базовая архитектура по умолчанию: Тороидальная матрица 6x6
-        self.arch: BaseArchitecture = ToroidalGridArchitecture(
-            rows=6,
-            cols=6,
-            q_required=self.q_required,
+        self.arch: BaseArchitecture = Matrix16Architecture(
             total_initial_requests=self.total_requests,
-            return_to_origin=self.return_to_origin
+            return_to_origin=self.return_to_origin, formulas=self.formulas,
         )
+        self.arch.set_random_q(True, min_q=4, max_q=self.arch.rows)
         self.ctrl = SimulationController(self.arch, speed_ms=400)
         self.analytics = AnalyticsRecorder(Path(__file__).with_name("analytics") / "simulation.sqlite")
-        self.analytics.start_run(
-            self.arch,
-            metadata={"experiment_name": "toroidal_grid:live", "failure_mode": "none"},
-        )
+        self.analytics.prepare_run({"experiment_name": "Матрица · ручной прогон", "failure_mode": "none"})
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._on_timer_tick)
@@ -719,50 +342,33 @@ class MainWindow(QMainWindow):
 
     def _randomize_faults(self) -> None:
         seed = self.spin_fault_seed.value()
-        count = self.spin_faults.value()
-        probability = self.spin_fault_probability.value()
-        seed_value = None if seed < 0 else seed
+        seed = random.SystemRandom().randrange(2**31) if seed < 0 else seed
+        limit = self.spin_faults.value()
+        random_count = self.chk_fault_count.isChecked()
         mode = self.combo_fault_mode.currentData()
+        upper = min(limit, self.arch.fault_candidate_count(exclude_scheduled=mode == "scheduled"))
+        count = random.Random(f"{seed}:count").randint(1, upper) if random_count and upper else upper
+        probability = self.spin_fault_probability.value()
+        payload = {"count": count, "count_limit": limit, "random_count": random_count,
+                   "probability": probability, "seed": seed}
         if mode == "scheduled":
-            plan = self.ctrl.schedule_random_faults(
-                count=count,
-                probability=probability,
-                seed=seed_value,
-            )
-            self.analytics.record_action(
-                self.arch,
-                "scheduled_fault_plan",
-                {
-                    "count": count,
-                    "probability": probability,
-                    "seed": seed_value,
-                    "plan": {str(tick): [list(address) for address in addresses] for tick, addresses in plan.items()},
-                },
-            )
-            self.analytics.update_run_metadata(
-                failure_mode="scheduled",
-                failure_target_count=count,
-                failure_probability=probability,
-                failure_seed=seed_value,
-            )
+            plan = self.ctrl.schedule_random_faults(count=count, probability=probability, seed=seed)
+            payload["plan"] = plan
+            affected = sum(map(len, plan.values()))
+            action = "scheduled_fault_plan"
+            outcome = "Запланировано"
         else:
-            self.ctrl.randomize_faults(
-                count=count,
-                probability=probability,
-                seed=seed_value,
-            )
-            self.analytics.record_action(
-                self.arch,
-                "random_faults_now",
-                {"count": count, "probability": probability, "seed": seed_value},
-            )
+            affected = len(self.ctrl.randomize_faults(count=count, probability=probability, seed=seed))
+            action = "random_faults_now"
+            outcome = "Активировано или отложено"
+        try:
+            self.analytics.record_action(self.arch, action, {**payload, "affected": affected})
             self.analytics.update_run_metadata(
-                failure_mode="immediate",
-                failure_target_count=count,
-                failure_probability=probability,
-                failure_seed=seed_value,
+                failure_mode=mode, failure_target_count=count, failure_probability=probability, failure_seed=seed,
             )
-        self._update_logs()
+        except (sqlite3.Error, OSError) as exc:
+            self._report_save_error(exc)
+        self.lbl_fault_result.setText(f"Выбрано для проверки: {count} · {outcome.lower()}: {affected} · Seed: {seed}")
         self.refresh_all()
 
     def _init_ui(self) -> None:
@@ -772,24 +378,37 @@ class MainWindow(QMainWindow):
         main_layout.setContentsMargins(10, 10, 10, 10)
         main_layout.setSpacing(8)
 
-        # 1. Верхняя панель управления и переключатель топологий
+        workspace_tabs = QTabWidget()
+        simulation_page = QWidget()
+        simulation_layout = QVBoxLayout(simulation_page)
+        simulation_layout.setContentsMargins(6, 8, 6, 4)
+        simulation_layout.setSpacing(8)
+
         ctrl_bar = QHBoxLayout()
         ctrl_bar.setSpacing(6)
 
         # Свитчер топологий
         ctrl_bar.addWidget(QLabel("Топология:"))
         self.combo_topo = QComboBox()
-        self.combo_topo.addItem("Тороидальная матрица 6x6", "torus")
-        self.combo_topo.addItem("Пирамидальная архитектура (W=[4,5,6,7,8])", "pyramid")
-        self.combo_topo.addItem("Ромбовидная архитектура", "rhombus")
-        self.combo_topo.addItem("Восьмиконечная звезда (Star-8, 4 входа)", "star8_4in")
-        self.combo_topo.addItem("Восьмиконечная звезда (Star-8, 6 входов)", "star8_6in")
-        self.combo_topo.addItem("Гексагональная сота (Honeycomb, deg=3)", "honeycomb")
-        self.combo_topo.addItem("Симметричная звезда C8 (Sym-Star8, deg=3)", "sym_star8")
-        self.combo_topo.addItem("Расширенная воронка 6->8 (W=[6,8,8,8,8], deg=3)", "funnel8")
-        self.combo_topo.addItem("Хордовая воронка 6->8 (deg=3, хорда +4)", "chordal_funnel8")
+        self.combo_topo.addItem("Матрица", "matrix16")
+        self.combo_topo.addItem("Пирамида", "pyramid")
+        self.combo_topo.addItem("Ромб", "rhombus")
         self.combo_topo.currentIndexChanged.connect(self._on_topo_changed)
         ctrl_bar.addWidget(self.combo_topo)
+        ctrl_bar.addStretch(1)
+        shape_button = QPushButton("Форма топологии")
+        shape_button.clicked.connect(self._edit_shape)
+        ctrl_bar.addWidget(shape_button)
+        inputs_button = QPushButton("Настройки входов")
+        inputs_button.clicked.connect(self._edit_input_limits)
+        ctrl_bar.addWidget(inputs_button)
+        formula_button = QPushButton("Формулы")
+        formula_button.clicked.connect(self._edit_formulas)
+        ctrl_bar.addWidget(formula_button)
+        settings_button = QPushButton("Параметры")
+        ctrl_bar.addWidget(settings_button)
+        simulation_layout.addLayout(ctrl_bar)
+        ctrl_bar = QHBoxLayout()
 
         self.btn_prev = QPushButton("Назад")
         self.btn_prev.clicked.connect(self.ctrl.step_backward)
@@ -804,7 +423,7 @@ class MainWindow(QMainWindow):
         ctrl_bar.addWidget(self.btn_next)
 
         self.btn_end = QPushButton("В конец")
-        self.btn_end.clicked.connect(self.ctrl.fast_forward)
+        self.btn_end.clicked.connect(self._finish_simulation)
         ctrl_bar.addWidget(self.btn_end)
 
         self.btn_reset = QPushButton("Сброс")
@@ -830,59 +449,65 @@ class MainWindow(QMainWindow):
         self.spin_speed.valueChanged.connect(self._on_speed_changed)
         ctrl_bar.addWidget(self.spin_speed)
 
-        main_layout.addLayout(ctrl_bar)
+        simulation_layout.addLayout(ctrl_bar)
 
         # 2. Подпанель параметров симуляции (q, N, формула)
         params_bar = QHBoxLayout()
         params_bar.setSpacing(8)
 
-        params_bar.addWidget(QLabel("Разрядность q:"))
-        self.spin_q = QSpinBox()
-        self.spin_q.setRange(2, 6)
-        self.spin_q.setValue(self.q_required)
-        self.spin_q.valueChanged.connect(self._on_q_changed)
-        params_bar.addWidget(self.spin_q)
-
-        self.chk_random_q = QCheckBox("Случайная q")
-        self.chk_random_q.setToolTip("Для каждой заявки случайно выбирается q от 2 до указанного значения")
-        self.chk_random_q.toggled.connect(self._on_random_q_changed)
-        params_bar.addWidget(self.chk_random_q)
-
-        params_bar.addWidget(QLabel("Заявок N:"))
+        params_bar.addWidget(QLabel("Всего N:"))
         self.spin_n = QSpinBox()
         self.spin_n.setRange(1, 24)
         self.spin_n.setValue(self.total_requests)
         self.spin_n.valueChanged.connect(self._on_n_changed)
         params_bar.addWidget(self.spin_n)
 
-        t_life = 2 * self.q_required + self.q_required + 2
-        self.lbl_formula = QLabel(f"Время жизни: 2*q + q + 2 = {t_life} т.")
-        self.lbl_formula.setStyleSheet("color: #4fc3f7; font-weight: bold;")
-        params_bar.addWidget(self.lbl_formula)
-
         params_bar.addWidget(QLabel("Алгоритм:"))
         self.combo_mode = QComboBox()
-        self.combo_mode.addItem("Возврат в ячейку (маятниковый)", True)
-        self.combo_mode.addItem("Идти вниз при смещении", False)
+        self.combo_mode.addItem("Возврат в исходный столбец", True)
+        self.combo_mode.addItem("Вниз по новому столбцу", False)
+        self.combo_mode.setCurrentIndex(self.combo_mode.findData(self.arch.return_to_origin))
         self.combo_mode.currentIndexChanged.connect(self._on_routing_mode_changed)
         params_bar.addWidget(self.combo_mode)
 
+        params_bar.addWidget(QLabel("Связей:"))
+        self.spin_connections = QSpinBox()
+        self.spin_connections.setRange(2, 4)
+        self.spin_connections.setValue(Matrix16Architecture.DEFAULT_CONNECTION_COUNT)
+        self.spin_connections.setToolTip("Число исходящих связей на следующий слой")
+        self.spin_connections.valueChanged.connect(
+            lambda _count: self._on_topo_changed(self.combo_topo.currentIndex())
+        )
+        params_bar.addWidget(self.spin_connections)
+
         params_bar.addStretch(1)
-        main_layout.addLayout(params_bar)
+        settings = QDialog(self)
+        settings.setWindowTitle("Параметры симуляции")
+        settings_layout = QVBoxLayout(settings)
+        settings_tabs = QTabWidget()
+        settings_layout.addWidget(settings_tabs)
+        parameters = QWidget()
+        parameter_layout = QVBoxLayout(parameters)
+        parameter_layout.addLayout(params_bar)
+        settings_tabs.addTab(parameters, "Заявки и связи")
+        settings_button.clicked.connect(settings.open)
 
         fault_bar = QHBoxLayout()
         fault_bar.setSpacing(8)
-        fault_bar.addWidget(QLabel("Случайные неисправности:"))
+        fault_bar.addWidget(QLabel("Число узлов:"))
         self.spin_faults = QSpinBox()
         self.spin_faults.setRange(1, 100)
         self.spin_faults.setValue(1)
-        self.spin_faults.setToolTip("Количество случайно выбранных не входных нейронов")
+        self.spin_faults.setToolTip("Количество выбранных узлов. В случайном режиме это верхняя граница.")
         fault_bar.addWidget(self.spin_faults)
+        self.chk_fault_count = QCheckBox("От 1 до этого числа")
+        self.chk_fault_count.setToolTip("Количество выбирается заново при каждом нажатии «Сгенерировать».")
+        fault_bar.addWidget(self.chk_fault_count)
         fault_bar.addWidget(QLabel("Вероятность:"))
         self.spin_fault_probability = QDoubleSpinBox()
         self.spin_fault_probability.setRange(0.0, 1.0)
-        self.spin_fault_probability.setSingleStep(0.1)
-        self.spin_fault_probability.setDecimals(2)
+        self.spin_fault_probability.setSingleStep(0.00001)
+        self.spin_fault_probability.setDecimals(6)
         self.spin_fault_probability.setValue(1.0)
         self.spin_fault_probability.setToolTip("Вероятность применения отказа к каждому выбранному нейрону")
         fault_bar.addWidget(self.spin_fault_probability)
@@ -899,12 +524,18 @@ class MainWindow(QMainWindow):
         self.combo_fault_mode.addItem("Распределить по времени", "scheduled")
         self.combo_fault_mode.setToolTip("Сразу отключить выбранные узлы или запланировать их отказы на будущие такты")
         fault_bar.addWidget(self.combo_fault_mode)
-        self.btn_random_faults.setToolTip("Сделать неисправными рабочие нейроны сейчас или на будущих тактах; входы не выбираются")
+        self.btn_random_faults.setToolTip("Сделать неисправными рабочие нейроны сейчас или на будущих тактах")
         self.btn_random_faults.clicked.connect(self._randomize_faults)
         fault_bar.addWidget(self.btn_random_faults)
 
         fault_bar.addStretch(1)
-        main_layout.addLayout(fault_bar)
+        failures = QWidget()
+        failures_layout = QVBoxLayout(failures)
+        failures_layout.addLayout(fault_bar)
+        self.lbl_fault_result = QLabel()
+        failures_layout.addWidget(self.lbl_fault_result)
+        settings_tabs.addTab(failures, "Неисправности")
+        self.settings_dialog = settings
 
         # 3. Рабочая область: Графический канвас слева, статистика и лог справа
         splitter = QSplitter(Qt.Horizontal)
@@ -912,13 +543,24 @@ class MainWindow(QMainWindow):
 
         # Графический канвас топологии
         self.canvas = TopologyCanvasWidget(ctrl=self.ctrl, parent=self)
-        splitter.addWidget(self.canvas)
+        self.canvas_scroll = QScrollArea()
+        self.canvas_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.canvas_scroll.setWidgetResizable(True)
+        self.canvas_scroll.setWidget(self.canvas)
+        self.canvas_scroll.setMinimumWidth(
+            self.canvas.minimumWidth() + self.canvas_scroll.verticalScrollBar().sizeHint().width()
+        )
+        splitter.addWidget(self.canvas_scroll)
 
         # Правая панель: KPI и консоль
         side_widget = QWidget()
         side_layout = QVBoxLayout(side_widget)
         side_layout.setContentsMargins(8, 0, 0, 0)
         side_layout.setSpacing(6)
+
+        self.lbl_shape = QLabel()
+        self.lbl_shape.setWordWrap(True)
+        side_layout.addWidget(self.lbl_shape)
 
         stats_layout = QGridLayout()
         stats_layout.setContentsMargins(0, 0, 0, 0)
@@ -946,25 +588,57 @@ class MainWindow(QMainWindow):
         stats_layout.addWidget(QLabel("P_отк:"), 2, 0)
         stats_layout.addWidget(self.kpi_fail_rate, 2, 1)
 
-        stats_layout.addWidget(QLabel("Сбоев:"), 2, 2)
+        stats_layout.addWidget(QLabel("Неисправно:"), 2, 2)
         stats_layout.addWidget(self.kpi_faults, 2, 3)
 
         side_layout.addLayout(stats_layout)
 
-        # Легенда иерархии маршрутизации (1: Основной, 2: Мост, 3: Резерв)
-        legend_layout = QHBoxLayout()
-        legend_layout.setContentsMargins(0, 2, 0, 2)
-        legend_layout.setSpacing(6)
-        lbl_p = QLabel("― Приоритет 1 (Осн.)")
-        lbl_p.setStyleSheet("color: #4fc3f7; font-weight: bold; font-size: 8pt;")
-        lbl_s = QLabel("╌ Приоритет 2 (Мост)")
-        lbl_s.setStyleSheet("color: #90a4ae; font-size: 8pt;")
-        lbl_t = QLabel("┄ Приоритет 3 (Резерв)")
-        lbl_t.setStyleSheet("color: #757575; font-size: 8pt;")
-        legend_layout.addWidget(lbl_p)
-        legend_layout.addWidget(lbl_s)
-        legend_layout.addWidget(lbl_t)
-        side_layout.addLayout(legend_layout)
+        arrival_bar = QHBoxLayout()
+        arrival_bar.addWidget(QLabel("Первый такт (start):"))
+        self.spin_arrival_start = QSpinBox()
+        self.spin_arrival_start.setRange(1, 1000)
+        self.spin_arrival_start.setValue(self.arch.generation_start_tick)
+        self.spin_arrival_start.setMaximumWidth(90)
+        self.spin_arrival_start.setKeyboardTracking(False)
+        self.spin_arrival_start.setAccessibleName("Первый такт появления заявки")
+        self.spin_arrival_start.setToolTip("Первый такт появления заявок; изменение влияет на будущие появления")
+        arrival_bar.addWidget(self.spin_arrival_start)
+        arrival_bar.addWidget(QLabel("Пауза (period), т.:"))
+        self.spin_arrival_period = QSpinBox()
+        self.spin_arrival_period.setRange(1, 1000)
+        self.spin_arrival_period.setValue(self.arch.generation_period)
+        self.spin_arrival_period.setMaximumWidth(90)
+        self.spin_arrival_period.setKeyboardTracking(False)
+        self.spin_arrival_period.setAccessibleName("Период появления заявок в тактах")
+        self.spin_arrival_period.setToolTip("Пауза после выхода. Стандартное значение 3L + 3. Доступна в формулах как period.")
+        arrival_bar.addWidget(self.spin_arrival_period)
+        arrival_bar.addStretch(1)
+        self.spin_arrival_start.valueChanged.connect(self._on_arrival_schedule_changed)
+        self.spin_arrival_period.valueChanged.connect(self._on_arrival_schedule_changed)
+        parameter_layout.addLayout(arrival_bar)
+        done = QDialogButtonBox(QDialogButtonBox.Close)
+        done.rejected.connect(settings.close)
+        settings_layout.addWidget(done)
+
+        jump_bar = QHBoxLayout()
+        jump_bar.addWidget(QLabel("Рывок на:"))
+        self.spin_jump = QSpinBox()
+        self.spin_jump.setRange(1, 1000)
+        self.spin_jump.setValue(10)
+        self.spin_jump.setSuffix(" т.")
+        self.spin_jump.setToolTip("Количество тактов для рывка")
+        jump_bar.addWidget(self.spin_jump)
+        self.btn_jump = QPushButton("Вперёд")
+        self.btn_jump.setToolTip("Продвинуть симуляцию на указанное число тактов или до её завершения")
+        self.btn_jump.clicked.connect(lambda _checked=False: self._run_ahead(self.spin_jump.value()))
+        jump_bar.addWidget(self.btn_jump)
+        jump_bar.addStretch(1)
+        side_layout.addLayout(jump_bar)
+
+        self.matrix_legend = QLabel()
+        self.matrix_legend.setWordWrap(True)
+        self.matrix_legend.setStyleSheet("color: #90a4ae; font-size: 8pt;")
+        side_layout.addWidget(self.matrix_legend)
 
         self.log_view = QTextEdit()
         self.log_view.setReadOnly(True)
@@ -972,14 +646,11 @@ class MainWindow(QMainWindow):
         side_layout.addWidget(self.log_view, 1)
 
         splitter.addWidget(side_widget)
-        splitter.setStretchFactor(0, 4)
-        splitter.setStretchFactor(1, 2)
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([900, 310])
 
-        workspace_tabs = QTabWidget()
-        simulation_page = QWidget()
-        simulation_layout = QVBoxLayout(simulation_page)
-        simulation_layout.setContentsMargins(0, 0, 0, 0)
-        simulation_layout.addWidget(splitter)
+        simulation_layout.addWidget(splitter, 1)
         workspace_tabs.addTab(simulation_page, "Симуляция")
 
         self.analytics_panel = AnalyticsPanel(self.analytics)
@@ -997,6 +668,11 @@ class MainWindow(QMainWindow):
                 background: transparent;
                 color: #b0b0b0;
             }
+            QLabel#sectionTitle {
+                color: #dce4ec;
+                font-weight: bold;
+                padding: 4px;
+            }
             QPushButton {
                 background-color: #2b2b2b;
                 border: 1px solid #3c3c3c;
@@ -1007,6 +683,10 @@ class MainWindow(QMainWindow):
             QPushButton:hover {
                 background-color: #363636;
                 border-color: #555555;
+            }
+            QPushButton:checked {
+                background-color: #214456;
+                border-color: #4fc3f7;
             }
             QComboBox {
                 background-color: #242424;
@@ -1064,103 +744,61 @@ class MainWindow(QMainWindow):
         """Переключение режима маршрутизации (возврат в ячейку / идти вниз при смещении)."""
         self.ctrl.set_return_to_origin(bool(self.combo_mode.currentData()))
         self.return_to_origin = self.arch.return_to_origin
-        if bool(self.combo_mode.currentData()) != self.return_to_origin:
-            self.combo_mode.blockSignals(True)
-            self.combo_mode.setCurrentIndex(self.combo_mode.findData(self.return_to_origin))
-            self.combo_mode.blockSignals(False)
-        self.analytics.record_action(
-            self.arch,
-            "routing_mode",
-            {"return_to_origin": self.return_to_origin},
-        )
+        try:
+            self.analytics.record_snapshot(
+                self.arch, action_type="routing_mode",
+                payload={"return_to_origin": self.return_to_origin},
+            )
+        except (sqlite3.Error, OSError) as exc:
+            self._report_save_error(exc)
         self.refresh_all()
 
-    def _on_topo_changed(self, index: int) -> None:
-        """Переключение топологии через свитчер."""
+    def _on_topo_changed(self, _index: int) -> None:
         key = self.combo_topo.currentData()
+        profile = self.shape_settings[key]
+        start, period = self.spin_arrival_start.value(), self.spin_arrival_period.value()
+        if period == Matrix16Architecture.default_input_period(self.arch.rows):
+            period = Matrix16Architecture.default_input_period(profile.layers)
         self.ctrl.pause()
-
-        if key in ("pyramid", "rhombus"):
-            self.return_to_origin = False
-            self.combo_mode.blockSignals(True)
-            self.combo_mode.setCurrentIndex(self.combo_mode.findData(False))
-            self.combo_mode.blockSignals(False)
-            self.combo_mode.setToolTip("В этой архитектуре после обхода заявка продолжает движение вертикально вниз")
+        self.combo_mode.setEnabled(key == "matrix16")
+        self.combo_mode.setToolTip("После обхода пирамида и ромб продолжают движение вниз" if key != "matrix16" else "")
+        settings = self.input_settings.get(key, {})
+        columns = 8 if key == "matrix16" else profile.inputs
+        settings = {name: list(values[:columns]) + [None] * max(0, columns - len(values))
+                    for name, values in settings.items()}
+        if "input_request_limits" in settings:
+            settings["input_request_limits"] = [self.total_requests if value is None else value
+                                                 for value in settings["input_request_limits"]]
+        common = dict(q_required=min(4, profile.layers), total_initial_requests=self.total_requests,
+                      connection_count=self.spin_connections.value(), formulas=self.formulas, **settings)
+        if key == "matrix16":
+            self.arch = Matrix16Architecture(rows=profile.layers, return_to_origin=self.return_to_origin, **common)
         else:
-            self.combo_mode.setToolTip("")
-        self.combo_mode.setEnabled(key not in ("pyramid", "rhombus"))
-        # В пирамиде и ромбе пять последовательных слоёв, поэтому q=6 при
-        # движении только вниз заведомо не может построить измерительный тракт.
-        self.spin_q.blockSignals(True)
-        self.spin_q.setMaximum(5 if key in ("pyramid", "rhombus") else 6)
-        self.q_required = self.spin_q.value()
-        self.spin_q.blockSignals(False)
-        self._update_q_formula()
-
-        if key == "torus":
-            self.arch = ToroidalGridArchitecture(
-                rows=6, cols=6,
-                q_required=self.q_required,
-                total_initial_requests=self.total_requests,
-                return_to_origin=self.return_to_origin
-            )
-        elif key == "pyramid":
-            self.arch = PyramidalArchitecture(
-                widths=[4, 5, 6, 7, 8],
-                q_required=self.q_required,
-                total_initial_requests=self.total_requests,
-                return_to_origin=self.return_to_origin
-            )
-        elif key == "rhombus":
-            self.arch = RhomboidArchitecture(
-                widths=[4, 6, 8, 6, 4],
-                q_required=self.q_required,
-                total_initial_requests=self.total_requests,
-                return_to_origin=self.return_to_origin
-            )
-        elif key in ("star8", "star8_4in"):
-            self.arch = Star8Architecture(
-                ray_depth=4,
-                num_inputs=4,
-                q_required=self.q_required,
-                total_initial_requests=self.total_requests
-            )
-        elif key == "star8_6in":
-            self.arch = Star8Architecture(
-                ray_depth=4,
-                num_inputs=6,
-                q_required=self.q_required,
-                total_initial_requests=self.total_requests
-            )
-        elif key == "honeycomb":
-            self.arch = HoneycombPipelineArchitecture(
-                rows=5, cols=6,
-                q_required=self.q_required,
-                total_initial_requests=self.total_requests
-            )
-        elif key == "sym_star8":
-            self.arch = SymmetricStar8Architecture(
-                ray_depth=4,
-                num_inputs=6,
-                q_required=self.q_required,
-                total_initial_requests=self.total_requests
-            )
-        elif key == "funnel8":
-            self.arch = Funnel8Architecture(
-                q_required=self.q_required,
-                total_initial_requests=self.total_requests
-            )
-        elif key == "chordal_funnel8":
-            self.arch = ChordalFunnel8Architecture(
-                q_required=self.q_required,
-                total_initial_requests=self.total_requests
-            )
-
-        if self.chk_random_q.isChecked():
-            self.arch.set_random_q(True, min_q=2, max_q=self.q_required)
+            architecture = PyramidalArchitecture if key == "pyramid" else RhomboidArchitecture
+            self.arch = architecture(widths=profile.widths(key), **common)
+        self.arch.set_periodic_generation(start, period)
+        self.arch.set_random_q(True, min_q=min(4, self.arch.rows), max_q=self.arch.rows)
         self.ctrl.set_architecture(self.arch)
         self.canvas.rebuild_canvas()
+        self.canvas_scroll.verticalScrollBar().setValue(0)
+        scrollbar = self.canvas_scroll.horizontalScrollBar()
+        QTimer.singleShot(0, self, lambda: scrollbar.setValue(scrollbar.maximum() // 2))
         self.refresh_all()
+
+    def _edit_shape(self) -> None:
+        key = self.combo_topo.currentData()
+        current = self.shape_settings[key]
+        proposed = edit_shape(self, key, current)
+        if proposed is not None and proposed != current:
+            self.shape_settings[key] = proposed
+            if proposed.widths(key) != current.widths(key):
+                self._on_topo_changed(self.combo_topo.currentIndex())
+
+    def _edit_formulas(self) -> None:
+        proposed = edit_formulas(self, self.formulas, self.arch.formula_values(self.arch.neurons[0][0]))
+        if proposed is not None and proposed != self.formulas:
+            self.formulas = proposed
+            self._on_topo_changed(self.combo_topo.currentIndex())
 
     def _on_timer_tick(self) -> None:
         if self.ctrl.state == PlayState.PLAYING:
@@ -1169,41 +807,148 @@ class MainWindow(QMainWindow):
     def toggle_play(self) -> None:
         self.ctrl.toggle_play()
 
+    def _finish_simulation(self) -> None:
+        history_left = len(self.arch.history) - 1 - self.arch.current_history_index
+        values = [self.arch.formula_values(entry) for entry in self.arch.neurons[0]]
+        first = max(self.formulas.first_tick(value) for value in values)
+        max_pause = max(
+            self.arch.input_periods[i] or self.formulas.pause_ticks(value)
+            for i, value in enumerate(values)
+        )
+        max_service = self.arch.request_duration(self.arch.rows, self.arch.rows)
+        budget = history_left + first + self.arch.total_initial_requests * (max_pause + max_service)
+        self._run_ahead(max(500, budget))
+
+    def _run_ahead(self, max_ticks: int) -> None:
+        try:
+            self.ctrl.fast_forward(max_ticks, on_new_tick=self._record_request_tick)
+        except (sqlite3.Error, OSError) as exc:
+            self.ctrl.pause()
+            self._report_save_error(exc)
+
+    def _report_save_error(self, error: Exception) -> None:
+        self.statusBar().showMessage(f"Не удалось сохранить данные на такте {self.arch.current_tick}. {error}", 10000)
+
+    def _record_request_tick(self) -> None:
+        snapshot = self.arch.history[self.arch.current_history_index]
+        types = {"INPUT", "ROUTE", "OUTPUT", "DONE", "REJECT"}
+        if any(event["type"] in types or event["type"].startswith("FAULT") for event in snapshot.new_logs):
+            self.analytics.record_snapshot(self.arch)
+
+    def _edit_input_limits(self) -> None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Настройки входов")
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel(f"Общий лимит прогона N = {self.total_requests}. Ноль запрещает ввод на этом входе."))
+        layout.addWidget(QLabel("При каждом поступлении q рассчитывается заново. «По формуле» использует общую паузу."))
+        fields = QWidget()
+        grid = QGridLayout(fields)
+        controls = []
+        rows = self.arch.rows
+        for column, title in enumerate(("Вход", "Лимит", "Пауза T, т.")):
+            grid.addWidget(QLabel(title), 0, column)
+        for col, (limit, period) in enumerate(zip(
+            self.arch.input_request_limits, self.arch.input_periods,
+        )):
+            label = QLabel(f"Вход {col + 1}")
+            quota = QSpinBox()
+            quota.setRange(0, self.spin_n.maximum())
+            quota.setValue(limit)
+            delay = QSpinBox()
+            delay.setRange(0, self.spin_arrival_period.maximum())
+            delay.setSpecialValueText("По формуле")
+            delay.setValue(period or 0)
+            for i, widget in enumerate((label, quota, delay)):
+                grid.addWidget(widget, col + 1, i)
+            controls.append((quota, delay))
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(fields)
+        scroll.setMinimumHeight(min(fields.sizeHint().height() + 4, 420))
+        layout.addWidget(scroll)
+        random_bar = QHBoxLayout()
+        precision_button = QPushButton("Формула случайной q…")
+        precision_button.setToolTip("Задать правило выбора разрядности для каждой будущей заявки.")
+        proposed_formulas = self.formulas
+        random_period = QPushButton("Случайная пауза для входов")
+        base_period = Matrix16Architecture.default_input_period(rows)
+        random_period.setToolTip(f"Заполнить паузы целыми числами от {base_period} до {2 * base_period} тактов")
+
+        def edit_precision() -> None:
+            nonlocal proposed_formulas
+            values = self.arch.formula_values(self.arch.neurons[0][0])
+            proposed = edit_formulas(dialog, proposed_formulas, values, precision_only=True)
+            if proposed is not None:
+                proposed_formulas = proposed
+
+        def randomize_periods() -> None:
+            for _, delay in controls:
+                delay.setValue(random.randint(base_period, 2 * base_period))
+
+        precision_button.clicked.connect(edit_precision)
+        random_period.clicked.connect(randomize_periods)
+        random_bar.addWidget(precision_button)
+        random_bar.addWidget(random_period)
+        layout.addLayout(random_bar)
+        planned = QLabel()
+        layout.addWidget(planned)
+
+        def update_planned_count() -> None:
+            count = min(self.total_requests, sum(quota.value() for quota, _ in controls))
+            planned.setText(f"По заданным лимитам заявок в прогоне: до {count}")
+
+        for quota, _ in controls:
+            quota.valueChanged.connect(update_planned_count)
+        update_planned_count()
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() == QDialog.Accepted:
+            proposed = {"input_request_limits": [quota.value() for quota, _ in controls],
+                        "input_periods": [delay.value() or None for _, delay in controls]}
+            inputs_changed = any(values != list(getattr(self.arch, name)) for name, values in proposed.items())
+            if inputs_changed or proposed_formulas != self.formulas:
+                self.formulas = proposed_formulas
+                self.input_settings[self.combo_topo.currentData()] = proposed
+                self._on_topo_changed(self.combo_topo.currentIndex())
+
     def _on_speed_changed(self, val: int) -> None:
         self.ctrl.set_speed(val)
         if self.timer.isActive():
             self.timer.setInterval(val)
 
-    def _on_q_changed(self, val: int) -> None:
-        self.q_required = val
-        self._update_q_formula()
-        self._on_topo_changed(self.combo_topo.currentIndex())
+    def _on_arrival_schedule_changed(self, _value: int) -> None:
+        first = self.spin_arrival_start.value()
+        period = self.spin_arrival_period.value()
+        self.ctrl.set_periodic_generation(first, period)
+        try:
+            self.analytics.record_action(self.arch, "arrival_schedule", {"first_tick": first, "period": period})
+            self.analytics.update_run_metadata(generation_start_tick=first, generation_period=period)
+        except (sqlite3.Error, OSError) as exc:
+            self._report_save_error(exc)
 
     def _on_n_changed(self, val: int) -> None:
         self.total_requests = val
         self._on_topo_changed(self.combo_topo.currentIndex())
-
-    def _on_random_q_changed(self, checked: bool) -> None:
-        self._update_q_formula()
-        self._on_topo_changed(self.combo_topo.currentIndex())
-
-    def _update_q_formula(self) -> None:
-        if self.chk_random_q.isChecked():
-            self.lbl_formula.setText(f"Случайная q: 2–{self.q_required}; T = 3q + 2")
-        else:
-            self.lbl_formula.setText(f"Время жизни: 2*q + q + 2 = {3 * self.q_required + 2} т.")
 
     def _on_slider_moved(self, val: int) -> None:
         if val != self.arch.current_history_index:
             self.ctrl.go_to_tick(val)
 
     def _on_controller_tick(self, tick: int) -> None:
-        self.analytics.record_snapshot(self.arch)
+        if self.arch.current_history_index == len(self.arch.history) - 1:
+            try:
+                self.analytics.record_snapshot(self.arch)
+            except (sqlite3.Error, OSError) as exc:
+                if self.ctrl.state == PlayState.PLAYING:
+                    self.ctrl.pause()
+                self._report_save_error(exc)
         self.refresh_all()
+        if self.arch.is_finished() and self.analytics_panel.isVisible():
+            self.analytics_panel.refresh()
 
     def _on_controller_state_change(self, state: PlayState) -> None:
-        if state != PlayState.STOPPED:
-            self.analytics.record_action(self.arch, "play_state", {"state": state.name})
         if state == PlayState.PLAYING:
             self.btn_play.setText("Пауза")
             if not self.timer.isActive():
@@ -1217,19 +962,18 @@ class MainWindow(QMainWindow):
             if self.timer.isActive():
                 self.timer.stop()
         self.refresh_all()
+        if state != PlayState.STOPPED:
+            try:
+                self.analytics.record_action(self.arch, "play_state", {"state": state.name})
+            except sqlite3.Error as exc:
+                self._report_save_error(exc)
 
     def _on_controller_reset(self) -> None:
         if self.timer.isActive():
             self.timer.stop()
         self.btn_play.setText("Пуск")
-        mode = self.combo_fault_mode.currentData() if hasattr(self, "combo_fault_mode") else "none"
-        self.analytics.start_run(
-            self.arch,
-            metadata={
-                "experiment_name": f"{self.arch.get_topology_info().get('type', 'run')}:live",
-                "failure_mode": mode,
-            },
-        )
+        title = self.combo_topo.currentText()
+        self.analytics.prepare_run({"experiment_name": f"{title} · ручной прогон", "failure_mode": "none"})
         self.refresh_all()
 
     def refresh_all(self) -> None:
@@ -1248,6 +992,31 @@ class MainWindow(QMainWindow):
 
         self.lbl_tick.setText(f"Такт: {self.arch.current_tick} ({curr_idx}/{total_hist})")
 
+        if self.combo_mode.currentData() != self.arch.return_to_origin:
+            self.combo_mode.blockSignals(True)
+            self.combo_mode.setCurrentIndex(self.combo_mode.findData(self.arch.return_to_origin))
+            self.combo_mode.blockSignals(False)
+
+        bottom = "выходов" if self.arch.has_output_neurons else "снизу"
+        self.lbl_shape.setText(
+            f"{self.arch.rows} слоёв · до {self.arch.cols} в ряду · "
+            f"{self.arch.input_columns_count} входов · {self.arch.widths[-1]} {bottom}"
+        )
+        directions = ("1 ↓", "2 ↙", "3 ↘", "4 ↙↙")
+        legend = "   ".join(directions[:self.arch.connection_count])
+        if self.arch.return_to_origin:
+            legend += "   ·   С возвратом к исходному столбцу"
+        self.matrix_legend.setText(legend)
+
+        for control, value in (
+            (self.spin_arrival_start, self.arch.generation_start_tick),
+            (self.spin_arrival_period, self.arch.generation_period),
+        ):
+            if control.value() != value:
+                control.blockSignals(True)
+                control.setValue(value)
+                control.blockSignals(False)
+
         kpi = self.ctrl.get_kpi()
         self.kpi_total.setText(str(self.arch.total_initial_requests))
         self.kpi_active.setText(str(kpi["active"]))
@@ -1257,22 +1026,20 @@ class MainWindow(QMainWindow):
         self.kpi_fail_rate.setText(f"{kpi['fail_rate']:.1f} %")
 
         self._update_logs()
-        if hasattr(self, "analytics_panel"):
-            self.analytics_panel.refresh()
 
     def _update_logs(self) -> None:
         html_lines = []
-        for entry in self.arch.logs:
+        for entry in reversed(self.arch.logs):
             if entry["tick"] > self.arch.current_tick:
                 continue
 
             etype = entry["type"]
-            msg = entry["msg"]
+            msg = escape(entry["msg"])
             t = entry["tick"]
 
             if etype in ("FAULT", "REJECT"):
                 color = "#ef5350"
-            elif etype == "DONE":
+            elif etype in ("DONE", "OUTPUT"):
                 color = "#66bb6a"
             elif etype == "BUILT":
                 color = "#ab47bc"
@@ -1290,8 +1057,10 @@ class MainWindow(QMainWindow):
                 f"<span style='color: #cccccc;'>{msg}</span>"
                 f"</div>"
             )
+            if len(html_lines) == 160:
+                break
 
-        self.log_view.setHtml("".join(html_lines))
+        self.log_view.setHtml("".join(reversed(html_lines)))
         scrollbar = self.log_view.verticalScrollBar()
         scrollbar.setValue(scrollbar.maximum())
 

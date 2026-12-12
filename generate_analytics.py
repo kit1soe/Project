@@ -1,7 +1,7 @@
 """Generate reproducible analytics data for every supported topology.
 
 The command appends synthetic but model-generated runs to
-``analytics/simulation.sqlite``.  It is intentionally deterministic so that
+``analytics/demo.sqlite``.  It is intentionally deterministic so that
 the same database can be rebuilt for demos, screenshots and regression checks.
 """
 
@@ -12,17 +12,8 @@ from pathlib import Path
 from typing import Callable
 
 from analytics_db import AnalyticsRecorder
-from models import (
-    BaseArchitecture,
-    ChordalFunnel8Architecture,
-    Funnel8Architecture,
-    HoneycombPipelineArchitecture,
-    PyramidalArchitecture,
-    RhomboidArchitecture,
-    Star8Architecture,
-    SymmetricStar8Architecture,
-    ToroidalGridArchitecture,
-)
+from models import BaseArchitecture
+from topologies import Matrix16Architecture, PyramidalArchitecture, RhomboidArchitecture, shaped_widths
 from controller import SimulationController
 
 
@@ -31,63 +22,9 @@ Factory = Callable[[int, int, bool], BaseArchitecture]
 
 def _factories() -> list[tuple[str, Factory]]:
     return [
-        (
-            "torus",
-            lambda q, n, return_to_origin: ToroidalGridArchitecture(
-                rows=6, cols=6, q_required=q, total_initial_requests=n,
-                return_to_origin=return_to_origin,
-            ),
-        ),
-        (
-            "pyramid",
-            lambda q, n, return_to_origin: PyramidalArchitecture(
-                widths=[4, 5, 6, 7, 8], q_required=q,
-                total_initial_requests=n, return_to_origin=return_to_origin,
-            ),
-        ),
-        (
-            "rhombus",
-            lambda q, n, return_to_origin: RhomboidArchitecture(
-                widths=[4, 6, 8, 6, 4], q_required=q,
-                total_initial_requests=n, return_to_origin=return_to_origin,
-            ),
-        ),
-        (
-            "star8_4in",
-            lambda q, n, return_to_origin: Star8Architecture(
-                ray_depth=4, num_inputs=4, q_required=q, total_initial_requests=n,
-            ),
-        ),
-        (
-            "star8_6in",
-            lambda q, n, return_to_origin: Star8Architecture(
-                ray_depth=4, num_inputs=6, q_required=q, total_initial_requests=n,
-            ),
-        ),
-        (
-            "honeycomb",
-            lambda q, n, return_to_origin: HoneycombPipelineArchitecture(
-                rows=5, cols=6, q_required=q, total_initial_requests=n,
-            ),
-        ),
-        (
-            "sym_star8",
-            lambda q, n, return_to_origin: SymmetricStar8Architecture(
-                ray_depth=4, num_inputs=6, q_required=q, total_initial_requests=n,
-            ),
-        ),
-        (
-            "funnel8",
-            lambda q, n, return_to_origin: Funnel8Architecture(
-                q_required=q, total_initial_requests=n,
-            ),
-        ),
-        (
-            "chordal_funnel8",
-            lambda q, n, return_to_origin: ChordalFunnel8Architecture(
-                q_required=q, total_initial_requests=n,
-            ),
-        ),
+        ("matrix16", lambda q, n, back: Matrix16Architecture(q, n, return_to_origin=back)),
+        ("pyramid", lambda q, n, back: PyramidalArchitecture(shaped_widths("pyramid", 16, 4, 1), q, n)),
+        ("rhombus", lambda q, n, back: RhomboidArchitecture(shaped_widths("rhombus", 16, 4, 1), q, n)),
     ]
 
 
@@ -151,7 +88,7 @@ def generate(db_path: str | Path, *, replace: bool = False) -> list[dict[str, in
             results.append({"run_id": run_id, "scenario": f"{name}:fault", "steps": steps})
 
             # Branch run: walk back in the Memento history, inject a different
-            # fault and continue.  Both branches remain queryable by index.
+            # fault and continue from that checkpoint.
             branched = factory(4, 6, True)
             controller = SimulationController(branched)
             run_id = recorder.start_run(
@@ -200,7 +137,7 @@ def main() -> None:
     parser.add_argument(
         "--db",
         type=Path,
-        default=Path(__file__).with_name("analytics") / "simulation.sqlite",
+        default=Path(__file__).with_name("analytics") / "demo.sqlite",
         help="SQLite output path",
     )
     parser.add_argument("--replace", action="store_true", help="Clear the database before generating")

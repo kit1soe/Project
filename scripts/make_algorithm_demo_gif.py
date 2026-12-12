@@ -12,7 +12,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from controller import SimulationController
-from models import ChordalFunnel8Architecture, NeuronState, RequestStatus
+from models import NeuronState, RequestStatus
+from topologies import Matrix16Architecture
 
 
 WIDTH, HEIGHT = 960, 600
@@ -66,7 +67,7 @@ def _draw_background() -> Image.Image:
     return image
 
 
-def _render(architecture: ChordalFunnel8Architecture, phase: int) -> Image.Image:
+def _render(architecture: Matrix16Architecture, phase: int) -> Image.Image:
     image = _draw_background()
     draw = ImageDraw.Draw(image)
     topology = architecture.get_topology_info()
@@ -74,7 +75,7 @@ def _render(architecture: ChordalFunnel8Architecture, phase: int) -> Image.Image
     positions = {address: _point(node) for address, node in nodes.items()}
 
     draw.text((48, 36), "НС АЦП", font=FONT_TITLE, fill="#e7f3ff")
-    draw.text((183, 42), "Chordal-Funnel-8 · local self-routing", font=FONT_SUBTITLE, fill="#81a6c9")
+    draw.text((183, 42), "8 × 12 matrix · local self-routing", font=FONT_SUBTITLE, fill="#81a6c9")
 
     for edge in topology["edges"]:
         source = tuple(edge["from"])
@@ -84,10 +85,11 @@ def _render(architecture: ChordalFunnel8Architecture, phase: int) -> Image.Image
         color = "#28506c" if edge.get("type") == "primary" else "#1d3c52"
         draw.line((*positions[source], *positions[target]), fill=color, width=2)
 
+    active_requests = [request for request in architecture.all_requests if request.status == RequestStatus.IN_PROGRESS]
     # Draw a soft glow for every active route before the crisp route itself.
     glow = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
     glow_draw = ImageDraw.Draw(glow)
-    for request in architecture.all_requests:
+    for request in active_requests:
         if not request.path:
             continue
         points = [positions[address] for address in request.path if address in positions]
@@ -96,7 +98,7 @@ def _render(architecture: ChordalFunnel8Architecture, phase: int) -> Image.Image
     image = Image.alpha_composite(image.convert("RGBA"), glow.filter(ImageFilter.GaussianBlur(7))).convert("RGB")
     draw = ImageDraw.Draw(image)
 
-    for request in architecture.all_requests:
+    for request in active_requests:
         points = [positions[address] for address in request.path if address in positions]
         if len(points) > 1:
             draw.line(points, fill=request.color, width=4, joint="curve")
@@ -119,12 +121,11 @@ def _render(architecture: ChordalFunnel8Architecture, phase: int) -> Image.Image
             draw.line((x - 5, y - 5, x + 5, y + 5), fill="#ffd1d9", width=2)
             draw.line((x + 5, y - 5, x - 5, y + 5), fill="#ffd1d9", width=2)
 
-    active_requests = [request for request in architecture.all_requests if request.status == RequestStatus.IN_PROGRESS]
     for request in active_requests:
         if not request.path:
             continue
         x, y = positions[request.path[-1]]
-        pulse = 12 + int(4 * (0.5 + 0.5 * math.sin((phase + request.id) * math.pi)))
+        pulse = 12 + int(4 * (0.5 + 0.5 * math.sin((phase / FRAMES_PER_TICK + request.id * 0.25) * math.tau)))
         overlay = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
         overlay_draw = ImageDraw.Draw(overlay)
         overlay_draw.ellipse((x - pulse, y - pulse, x + pulse, y + pulse), outline=(*_hex(request.color), 180), width=3)
@@ -158,21 +159,21 @@ def _render(architecture: ChordalFunnel8Architecture, phase: int) -> Image.Image
     draw.ellipse((769, 365, 781, 377), fill="#f6c453")
     draw.text((791, 361), "input", font=FONT_TINY, fill="#b4c9dd")
     draw.ellipse((769, 393, 781, 405), fill="#2ed6b0")
-    draw.text((791, 389), "buffer", font=FONT_TINY, fill="#b4c9dd")
+    draw.text((791, 389), "active route", font=FONT_TINY, fill="#b4c9dd")
     draw.ellipse((769, 421, 781, 433), fill="#ff7591")
     draw.text((791, 417), "fault / reroute", font=FONT_TINY, fill="#b4c9dd")
     draw.text((766, 478), "No central dispatcher", font=FONT_TINY, fill="#7d9db6")
     draw.text((766, 496), "Every hop is local", font=FONT_TINY, fill="#7d9db6")
-    draw.text((48, 555), "A request meets a failed node, takes the chord, and keeps moving.", font=FONT_SMALL, fill="#7197b3")
+    draw.text((48, 555), "Requests bypass faulty nodes and travel down to the output layer.", font=FONT_SMALL, fill="#7197b3")
     return image
 
 
 def main() -> None:
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
-    architecture = ChordalFunnel8Architecture(q_required=4, total_initial_requests=6)
+    architecture = Matrix16Architecture(q_required=4, total_initial_requests=6, rows=12)
     architecture.set_generation_ticks([1, 2, 3, 4, 5, 6])
-    # Two layer-one failures force the chordal detour to become visible.
-    architecture.toggle_neuron_fault(1, 1)
+    # Two layer-one failures make the bypass visible.
+    architecture.toggle_neuron_fault(1, 0)
     architecture.toggle_neuron_fault(1, 2)
     controller = SimulationController(architecture)
 

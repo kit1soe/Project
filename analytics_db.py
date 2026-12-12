@@ -12,6 +12,7 @@ import csv
 import json
 import re
 import sqlite3
+from collections import defaultdict
 from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,6 +31,8 @@ CREATE TABLE IF NOT EXISTS runs (
     total_initial_requests INTEGER,
     single_use INTEGER,
     generation_ticks_json TEXT,
+    generation_start_tick INTEGER DEFAULT 1,
+    generation_period INTEGER DEFAULT 2,
     arrival_mode TEXT DEFAULT 'deterministic',
     arrival_rate REAL,
     arrival_seed INTEGER,
@@ -213,7 +216,6 @@ CREATE TABLE IF NOT EXISTS run_metrics (
 CREATE INDEX IF NOT EXISTS idx_ticks_run_order ON ticks(run_id, history_index);
 CREATE INDEX IF NOT EXISTS idx_events_run_tick ON events(run_id, tick);
 CREATE INDEX IF NOT EXISTS idx_events_run_type ON events(run_id, event_type);
-CREATE INDEX IF NOT EXISTS idx_requests_run_status ON requests(run_id, status_code);
 CREATE INDEX IF NOT EXISTS idx_neurons_run_address ON neuron_states(run_id, row, col);
 CREATE INDEX IF NOT EXISTS idx_actions_run_tick ON actions(run_id, tick);
 CREATE INDEX IF NOT EXISTS idx_fault_events_run_tick ON fault_events(run_id, tick);
@@ -265,9 +267,19 @@ def _layer_widths(topology: dict[str, Any]) -> list[int]:
 
 def _connect(path: str | Path) -> sqlite3.Connection:
     connection = sqlite3.connect(Path(path))
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    connection.executescript(SCHEMA)
+    try:
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        with connection:
+            connection.executescript("BEGIN;\n" + SCHEMA)
+            _migrate_columns(connection)
+    except Exception:
+        connection.close()
+        raise
+    return connection
+
+
+def _migrate_columns(connection: sqlite3.Connection) -> None:
     existing_columns = {
         row[1] for row in connection.execute("PRAGMA table_info(runs)").fetchall()
     }
@@ -280,6 +292,8 @@ def _connect(path: str | Path) -> sqlite3.Connection:
         "arrival_mode": "TEXT DEFAULT 'deterministic'",
         "arrival_rate": "REAL",
         "arrival_seed": "INTEGER",
+        "generation_start_tick": "INTEGER DEFAULT 1",
+        "generation_period": "INTEGER DEFAULT 2",
         "random_q_enabled": "INTEGER DEFAULT 0",
         "random_q_min": "INTEGER",
         "random_q_max": "INTEGER",
@@ -287,6 +301,13 @@ def _connect(path: str | Path) -> sqlite3.Connection:
     }.items():
         if column not in existing_columns:
             connection.execute(f"ALTER TABLE runs ADD COLUMN {column} {declaration}")
+    if {"generation_start_tick", "generation_period"} - existing_columns:
+        # Нерегулярное расписание и пуассоновский поток не имеют единого периода.
+        connection.execute(
+            "UPDATE runs SET generation_start_tick=NULL, generation_period=NULL "
+            "WHERE arrival_mode='poisson' OR "
+            "(generation_ticks_json IS NOT NULL AND generation_ticks_json <> 'null')"
+        )
     request_columns = {
         row[1] for row in connection.execute("PRAGMA table_info(requests)").fetchall()
     }
@@ -301,13 +322,12 @@ def _connect(path: str | Path) -> sqlite3.Connection:
         connection.execute(
             "UPDATE requests SET status_code='IN_PROGRESS' WHERE status_code IS NULL AND status LIKE '%обработ%'"
         )
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_requests_run_status ON requests(run_id, status_code)")
     neuron_columns = {
         row[1] for row in connection.execute("PRAGMA table_info(neuron_states)").fetchall()
     }
     if "input_stream_enabled" not in neuron_columns:
         connection.execute("ALTER TABLE neuron_states ADD COLUMN input_stream_enabled INTEGER DEFAULT 1")
-    connection.commit()
-    return connection
 
 
 class AnalyticsRecorder:
@@ -318,11 +338,20 @@ class AnalyticsRecorder:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.db = _connect(self.db_path)
         self.run_id: Optional[int] = None
-        self._backfill_legacy_metrics()
-        if replace:
-            self.clear()
-        else:
-            self._backfill_experiments()
+        self._draft_metadata: Optional[dict[str, Any]] = None
+        self._draft_actions: list[tuple[Any, ...]] = []
+        self._run_topology: dict[str, Any] = {}
+        self._last_snapshot = None
+        try:
+            if replace:
+                self.clear()
+            else:
+                with self.db:
+                    self._backfill_legacy_metrics()
+                    self._backfill_experiments()
+        except Exception:
+            self.db.close()
+            raise
 
     def _backfill_experiments(self) -> None:
         """Добавить сводки существующих запусков, не меняя их историю."""
@@ -367,11 +396,13 @@ class AnalyticsRecorder:
                 (run_id, topology.get("type") or run["architecture"] or "unknown", _json(_layer_widths(topology)),
                  _json(disconnected), completed, rejected, faulty, None),
             )
-        self.db.commit()
 
     def _backfill_legacy_metrics(self) -> None:
         """Fill derived tables for runs written by the previous recorder version."""
-        run_rows = self.db.execute("SELECT run_id FROM runs ORDER BY run_id").fetchall()
+        run_rows = self.db.execute(
+            "SELECT r.run_id, r.failure_target_count FROM runs r "
+            "WHERE NOT EXISTS (SELECT 1 FROM run_metrics m WHERE m.run_id=r.run_id) ORDER BY r.run_id"
+        ).fetchall()
         for run_row in run_rows:
             run_id = int(run_row[0])
             current = self.db.execute(
@@ -436,9 +467,10 @@ class AnalyticsRecorder:
                 1 for row in request_metrics
                 if row["status_code"] == "COMPLETED" and int(row["faulted_nodes_count"] or 0) > 0
             )
+            faults = self._fault_events(run_id, history_index)
             self.db.execute(
                 """
-                INSERT OR REPLACE INTO run_metrics(
+                INSERT INTO run_metrics(
                     run_id,history_index,measured_tick,total_generated,completed,rejected,active_peak,
                     total_ticks,event_count,fault_event_count,unique_faulty_neurons,planned_faults,
                     applied_faults,success_rate,completed_with_faults,mean_duration_ticks,
@@ -451,8 +483,8 @@ class AnalyticsRecorder:
                     int(active_peak or 0),
                     self.db.execute("SELECT COUNT(*) FROM ticks WHERE run_id=?", (run_id,)).fetchone()[0],
                     self.db.execute("SELECT COUNT(*) FROM events WHERE run_id=?", (run_id,)).fetchone()[0],
-                    self.db.execute("SELECT COUNT(*) FROM fault_events WHERE run_id=?", (run_id,)).fetchone()[0],
-                    int(faulty_now or 0), 0, 0,
+                    len(faults), int(faulty_now or 0), int(run_row["failure_target_count"] or 0),
+                    sum(fault["activated"] for fault in faults),
                     round(completed * 100.0 / generated, 3) if generated else 0.0,
                     completed_with_faults,
                     round(sum(durations) / len(durations), 3) if durations else None,
@@ -462,17 +494,22 @@ class AnalyticsRecorder:
                     round(completed / max(1, int(current[1] or 0)), 3), _now(),
                 ),
             )
-        self.db.commit()
 
     def clear(self) -> None:
         """Remove recorded data while keeping the schema."""
-        for table in (
-            "experiments", "run_metrics", "request_metrics", "fault_events", "actions",
-            "topology_edges", "topology_nodes", "neuron_states", "requests",
-            "events", "ticks", "runs"
-        ):
-            self.db.execute(f"DELETE FROM {table}")
-        self.db.commit()
+        with self.db:
+            for table in (
+                "experiments", "run_metrics", "request_metrics", "fault_events", "actions",
+                "topology_edges", "topology_nodes", "neuron_states", "requests", "events", "ticks", "runs",
+            ):
+                self.db.execute(f"DELETE FROM {table}")
+
+    def prepare_run(self, metadata: dict[str, Any]) -> None:
+        """Открыть конфигурацию без записи в базу до первой заявки."""
+        self.run_id = None
+        self._draft_metadata = dict(metadata)
+        self._draft_actions.clear()
+        self._last_snapshot = None
 
     def start_run(
         self,
@@ -484,16 +521,45 @@ class AnalyticsRecorder:
         """Create a new run and persist its initial topology and snapshot."""
         topology = _plain(architecture.get_topology_info())
         architecture_name = label or topology.get("type") or type(architecture).__name__
-        metadata = metadata or {}
+        previous_run, previous_topology = self.run_id, self._run_topology
+        try:
+            with self.db:
+                self.run_id = self._insert_run(architecture, topology, architecture_name, metadata or {})
+                self._run_topology = topology
+                self._write_topology(topology)
+                if self._draft_metadata is not None:
+                    for index, snapshot in enumerate(architecture.history[:architecture.current_history_index]):
+                        self._write_events(snapshot, index, snapshot.tick)
+                if self._draft_actions:
+                    self.db.executemany(
+                        "INSERT INTO actions(run_id,history_index,tick,action_type,payload_json,created_at) VALUES(?,?,?,?,?,?)",
+                        [(self.run_id, *action) for action in self._draft_actions],
+                    )
+                snapshot = self._write_snapshot(architecture, "run_start", None)
+        except Exception:
+            self.run_id, self._run_topology = previous_run, previous_topology
+            raise
+        self._draft_metadata = None
+        self._draft_actions.clear()
+        self._last_snapshot = snapshot
+        return self.run_id
+
+    def _insert_run(
+        self, architecture: Any, topology: dict[str, Any], architecture_name: str, metadata: dict[str, Any],
+    ) -> int:
+        periodic_arrivals = (
+            getattr(architecture, "arrival_mode", "deterministic") == "deterministic"
+            and getattr(architecture, "generation_ticks", None) is None
+        )
         cursor = self.db.execute(
             """
             INSERT INTO runs(
                 created_at, architecture, topology_json, q_required, routing_mode,
-                total_initial_requests, single_use, generation_ticks_json,
+                total_initial_requests, single_use, generation_ticks_json, generation_start_tick, generation_period,
                 arrival_mode, arrival_rate, arrival_seed,
                 random_q_enabled, random_q_min, random_q_max, random_q_seed, app_version,
                 experiment_name, failure_mode, failure_target_count, failure_probability, failure_seed
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 _now(),
@@ -504,6 +570,8 @@ class AnalyticsRecorder:
                 getattr(architecture, "total_initial_requests", None),
                 int(bool(getattr(architecture, "single_use", False))),
                 _json(getattr(architecture, "generation_ticks", None)),
+                getattr(architecture, "generation_start_tick", 1) if periodic_arrivals else None,
+                getattr(architecture, "generation_period", 2) if periodic_arrivals else None,
                 getattr(architecture, "arrival_mode", "deterministic"),
                 getattr(architecture, "arrival_rate", None),
                 getattr(architecture, "arrival_seed", None),
@@ -519,28 +587,30 @@ class AnalyticsRecorder:
                 metadata.get("failure_seed"),
             ),
         )
-        self.run_id = int(cursor.lastrowid)
-        self._write_topology(topology)
-        self.record_snapshot(architecture, action_type="run_start")
-        return self.run_id
+        return int(cursor.lastrowid)
 
     def update_run_metadata(self, **fields: Any) -> None:
         """Update experiment and failure parameters for the active run."""
-        if self.run_id is None:
-            return
         allowed = {
             "experiment_name", "failure_mode", "failure_target_count",
             "failure_probability", "failure_seed",
+            "generation_start_tick", "generation_period",
         }
         updates = {key: value for key, value in fields.items() if key in allowed}
         if not updates:
             return
+        if self.run_id is None:
+            if self._draft_metadata is not None:
+                self._draft_metadata.update(updates)
+            return
         assignments = ", ".join(f"{key}=?" for key in updates)
-        self.db.execute(
-            f"UPDATE runs SET {assignments} WHERE run_id=?",
-            (*updates.values(), self.run_id),
-        )
-        self.db.commit()
+        with self.db:
+            self.db.execute(f"UPDATE runs SET {assignments} WHERE run_id=?", (*updates.values(), self.run_id))
+            if "failure_target_count" in updates:
+                self.db.execute(
+                    "UPDATE run_metrics SET planned_faults=? WHERE run_id=?",
+                    (updates["failure_target_count"], self.run_id),
+                )
 
     def _write_topology(self, topology: dict[str, Any]) -> None:
         if self.run_id is None:
@@ -579,23 +649,21 @@ class AnalyticsRecorder:
         action_type: str,
         payload: Optional[dict[str, Any]] = None,
     ) -> None:
-        if self.run_id is None:
-            self.start_run(architecture)
-        self.db.execute(
-            """
-            INSERT INTO actions(run_id,history_index,tick,action_type,payload_json,created_at)
-            VALUES(?,?,?,?,?,?)
-            """,
-            (
-                self.run_id,
-                getattr(architecture, "current_history_index", None),
-                getattr(architecture, "current_tick", None),
-                action_type,
-                _json(payload or {}),
-                _now(),
-            ),
+        action = (
+            getattr(architecture, "current_history_index", None),
+            getattr(architecture, "current_tick", None),
+            action_type, _json(payload or {}), _now(),
         )
-        self.db.commit()
+        if self.run_id is None:
+            if self._draft_metadata is not None:
+                self._draft_actions.append(action)
+                return
+            self.start_run(architecture)
+        with self.db:
+            self.db.execute(
+                "INSERT INTO actions(run_id,history_index,tick,action_type,payload_json,created_at) VALUES(?,?,?,?,?,?)",
+                (self.run_id, *action),
+            )
 
     def record_snapshot(
         self,
@@ -606,16 +674,46 @@ class AnalyticsRecorder:
     ) -> None:
         """Upsert the current history branch and all detailed state tables."""
         if self.run_id is None:
-            self.start_run(architecture)
+            if self._draft_metadata is not None and not architecture.total_generated:
+                if action_type:
+                    self.record_action(architecture, action_type, payload)
+                return
+            pending_action = action_type and self._draft_metadata is not None
+            if pending_action:
+                self.record_action(architecture, action_type, payload)
+            try:
+                self.start_run(architecture, metadata=self._draft_metadata)
+            except Exception:
+                if pending_action:
+                    self._draft_actions.pop()
+                raise
             return
+        with self.db:
+            snapshot = self._write_snapshot(architecture, action_type, payload)
+        if snapshot is not None:
+            self._last_snapshot = snapshot
+
+    def _write_snapshot(self, architecture: Any, action_type: Optional[str], payload: Optional[dict[str, Any]]) -> Any:
         history = getattr(architecture, "history", [])
         history_index = int(getattr(architecture, "current_history_index", 0))
         if not history or history_index >= len(history):
             return
 
         snapshot = history[history_index]
+        if snapshot is self._last_snapshot and action_type is None:
+            return
         snapshot_data = _plain(snapshot)
         current_tick = int(getattr(snapshot, "tick", getattr(architecture, "current_tick", 0)))
+
+        last_index = self.db.execute(
+            "SELECT MAX(history_index) FROM ticks WHERE run_id=?", (self.run_id,),
+        ).fetchone()[0]
+        if last_index is not None and last_index >= len(history):
+            # В памяти будущее уже отброшено. Обычная перемотка оставляет его в архиве.
+            for table in ("ticks", "events", "fault_events", "requests", "request_metrics", "neuron_states"):
+                self.db.execute(
+                    f"DELETE FROM {table} WHERE run_id=? AND history_index>=?", (self.run_id, len(history)),
+                )
 
         self.db.execute("UPDATE ticks SET is_current=0 WHERE run_id=?", (self.run_id,))
         for table in ("events", "fault_events", "requests", "request_metrics", "neuron_states"):
@@ -645,47 +743,7 @@ class AnalyticsRecorder:
             ),
         )
 
-        for event in getattr(snapshot, "new_logs", []) or []:
-            event_data = _plain(event)
-            event_type = str(event_data.get("type", "INFO"))
-            message = str(event_data.get("msg", ""))
-            event_tick = int(event_data.get("tick", current_tick))
-            self.db.execute(
-                "INSERT INTO events(run_id,history_index,tick,event_type,message) VALUES(?,?,?,?,?)",
-                (
-                    self.run_id,
-                    history_index,
-                    event_tick,
-                    event_type,
-                    message,
-                ),
-            )
-            if event_type.startswith("FAULT"):
-                if "отлож" in message.lower() or "pending" in message.lower():
-                    event_kind = "deferred"
-                elif "план" in message.lower() or "отключ" in message.lower() or "переведен" in message.lower():
-                    event_kind = "activated"
-                else:
-                    event_kind = "fault"
-                addresses = re.findall(r"\((\d+)\s*,\s*(\d+)\)|\[(\d+)\s*,\s*(\d+)\]", message)
-                if not addresses:
-                    addresses = [(None, None, None, None)]
-                for first_row, first_col, second_row, second_col in addresses:
-                    self.db.execute(
-                        """
-                        INSERT INTO fault_events(run_id,history_index,tick,event_kind,row,col,message)
-                        VALUES(?,?,?,?,?,?,?)
-                        """,
-                        (
-                            self.run_id,
-                            history_index,
-                            event_tick,
-                            event_kind,
-                            int(first_row or second_row) if (first_row or second_row) else None,
-                            int(first_col or second_col) if (first_col or second_col) else None,
-                            message,
-                        ),
-                    )
+        self._write_events(snapshot, history_index, current_tick)
 
         for request in getattr(snapshot, "requests", []) or []:
             request_data = _plain(request)
@@ -755,8 +813,9 @@ class AnalyticsRecorder:
                 ),
             )
 
-        self._refresh_request_metrics(snapshot, history_index)
-        self._refresh_run_metrics(architecture, snapshot, history_index)
+        faults = self._fault_events(self.run_id, history_index)
+        self._refresh_request_metrics(snapshot, history_index, architecture, faults)
+        self._refresh_run_metrics(architecture, snapshot, history_index, faults)
 
         if action_type:
             self.db.execute(
@@ -769,25 +828,59 @@ class AnalyticsRecorder:
         finished = bool(getattr(architecture, "is_finished", lambda: False)())
         log_name = self._write_experiment_log(architecture) if finished else None
         self._refresh_experiment(architecture, snapshot, log_name)
-        if finished:
-            self.db.execute("UPDATE runs SET finished_at=? WHERE run_id=?", (_now(), self.run_id))
-        self.db.commit()
+        self.db.execute("UPDATE runs SET finished_at=? WHERE run_id=?", (_now() if finished else None, self.run_id))
+        return snapshot
+
+    def _write_events(self, snapshot: Any, history_index: int, current_tick: int) -> None:
+        for event in getattr(snapshot, "new_logs", []) or []:
+            event_type = str(event.get("type", "INFO"))
+            message = str(event.get("msg", ""))
+            event_tick = int(event.get("tick", current_tick))
+            self.db.execute(
+                "INSERT INTO events(run_id,history_index,tick,event_type,message) VALUES(?,?,?,?,?)",
+                (self.run_id, history_index, event_tick, event_type, message),
+            )
+            if not event_type.startswith("FAULT"):
+                continue
+            if event_type == "FAULT_PLAN":
+                event_kind = "planned"
+                addresses = []
+            else:
+                lower = message.lower()
+                if event_type == "FAULT_SKIP":
+                    event_kind = "skipped"
+                elif "отлож" in lower or "pending" in lower:
+                    event_kind = "deferred"
+                else:
+                    event_kind = "activated" if event_type == "FAULT" else "fault"
+                coordinates = re.findall(r"\((\d+)\s*,\s*(\d+)\)|\[(\d+)\s*,\s*(\d+)\]", message)
+                addresses = [(int(r1 or r2), int(c1 or c2)) for r1, c1, r2, c2 in coordinates]
+            self.db.executemany(
+                "INSERT INTO fault_events(run_id,history_index,tick,event_kind,row,col,message) VALUES(?,?,?,?,?,?,?)",
+                [(self.run_id, history_index, event_tick, event_kind, row, col, message)
+                 for row, col in addresses or [(None, None)]],
+            )
 
     def _write_experiment_log(self, architecture: Any) -> str:
         """Сохранить журнал завершённого запуска и вернуть путь относительно БД."""
-        relative_path = Path("logs") / f"run_{self.run_id}_events.csv"
+        relative_path = Path("logs") / self.db_path.name / f"run_{self.run_id}_events.csv"
         path = self.db_path.parent / relative_path
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("w", newline="", encoding="utf-8-sig") as handle:
-            writer = csv.DictWriter(handle, fieldnames=["tick", "type", "msg"])
-            writer.writeheader()
-            for event in getattr(architecture, "logs", []):
-                if int(event.get("tick", 0)) <= int(getattr(architecture, "current_tick", 0)):
-                    writer.writerow({key: event.get(key, "") for key in ("tick", "type", "msg")})
+        temporary = path.with_suffix(".tmp")
+        try:
+            with temporary.open("w", newline="", encoding="utf-8-sig") as handle:
+                writer = csv.DictWriter(handle, fieldnames=["tick", "type", "msg"])
+                writer.writeheader()
+                for event in getattr(architecture, "logs", []):
+                    if int(event.get("tick", 0)) <= int(getattr(architecture, "current_tick", 0)):
+                        writer.writerow({key: event.get(key, "") for key in ("tick", "type", "msg")})
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
         return relative_path.as_posix()
 
     def _refresh_experiment(self, architecture: Any, snapshot: Any, log_name: Optional[str]) -> None:
-        topology = _plain(architecture.get_topology_info())
+        topology = self._run_topology
         neurons = architecture.all_neurons()
         input_neurons = sorted((n for n in neurons if n.row == 0), key=lambda n: n.col)
         disconnected = [int(not n.input_stream_enabled) for n in input_neurons]
@@ -820,13 +913,25 @@ class AnalyticsRecorder:
             ),
         )
 
-    def _refresh_request_metrics(self, snapshot: Any, history_index: int) -> None:
-        """Materialize per-request timing, routing and fault exposure metrics."""
-        fault_rows = self.db.execute(
-            "SELECT DISTINCT row,col FROM fault_events WHERE run_id=? AND row IS NOT NULL AND col IS NOT NULL",
-            (self.run_id,),
+    def _fault_events(self, run_id: int, history_index: int) -> list[sqlite3.Row]:
+        # Ранее события плана и пропуска могли получить признак activated.
+        return self.db.execute(
+            """SELECT f.row,f.col,f.tick,f.event_kind='activated' AND EXISTS (
+                   SELECT 1 FROM events e WHERE e.run_id=f.run_id AND e.history_index=f.history_index
+                   AND e.tick=f.tick AND e.message=f.message AND e.event_type='FAULT'
+               ) AS activated
+               FROM fault_events f WHERE f.run_id=? AND f.history_index<=?""",
+            (run_id, history_index),
         ).fetchall()
-        fault_addresses = {(int(row[0]), int(row[1])) for row in fault_rows}
+
+    def _refresh_request_metrics(
+        self, snapshot: Any, history_index: int, architecture: Any, faults: list[sqlite3.Row],
+    ) -> None:
+        """Materialize per-request timing, routing and fault exposure metrics."""
+        fault_ticks = defaultdict(list)
+        for fault in faults:
+            if fault["activated"] and fault["row"] is not None and fault["col"] is not None:
+                fault_ticks[fault["row"], fault["col"]].append(fault["tick"])
         for request in getattr(snapshot, "requests", []) or []:
             request_data = _plain(request)
             status = getattr(request, "status", None)
@@ -836,8 +941,18 @@ class AnalyticsRecorder:
             completed = request_data.get("completed_at_tick")
             duration = int(completed - created) if created is not None and completed is not None else None
             service_time = request_data.get("service_time")
+            if getattr(architecture, "requires_output", False):
+                reroutes = sum(source[1] != target[1] for source, target in zip(path, path[1:]))
+                if duration is not None:
+                    duration += 1
+            else:
+                reroutes = max(0, len(path) - int(request_data.get("q_required") or 0))
             waiting = max(0, duration - service_time) if duration is not None and service_time is not None else None
-            faulted_nodes = sorted({address for address in path if address in fault_addresses})
+            stopped = completed if completed is not None else snapshot.tick
+            faulted_nodes = sorted({
+                address for address in path
+                if created is not None and any(created <= tick <= stopped for tick in fault_ticks.get(address, ()))
+            })
             self.db.execute(
                 """
                 INSERT OR REPLACE INTO request_metrics(
@@ -857,7 +972,7 @@ class AnalyticsRecorder:
                     service_time,
                     waiting,
                     len(path),
-                    max(0, len(path) - int(request_data.get("q_required") or 0)),
+                    reroutes,
                     len(faulted_nodes),
                     _json(faulted_nodes),
                     request_data.get("rejection_reason"),
@@ -875,7 +990,9 @@ class AnalyticsRecorder:
         fraction = position - lower
         return round(ordered[lower] + (ordered[upper] - ordered[lower]) * fraction, 3)
 
-    def _refresh_run_metrics(self, architecture: Any, snapshot: Any, history_index: int) -> None:
+    def _refresh_run_metrics(
+        self, architecture: Any, snapshot: Any, history_index: int, faults: list[sqlite3.Row],
+    ) -> None:
         current_tick = int(getattr(snapshot, "tick", getattr(architecture, "current_tick", 0)))
         request_rows = self.db.execute(
             "SELECT * FROM request_metrics WHERE run_id=? AND history_index=?",
@@ -888,14 +1005,6 @@ class AnalyticsRecorder:
             1 for row in request_rows
             if row["status_code"] == "COMPLETED" and int(row["faulted_nodes_count"] or 0) > 0
         )
-        fault_event_count = self.db.execute(
-            "SELECT COUNT(*) FROM fault_events WHERE run_id=? AND history_index<=?",
-            (self.run_id, history_index),
-        ).fetchone()[0]
-        applied_faults = self.db.execute(
-            "SELECT COUNT(*) FROM fault_events WHERE run_id=? AND history_index<=? AND event_kind='activated'",
-            (self.run_id, history_index),
-        ).fetchone()[0]
         active_peak = self.db.execute(
             "SELECT COALESCE(MAX(active_count),0) FROM ticks WHERE run_id=? AND history_index<=?",
             (self.run_id, history_index),
@@ -931,10 +1040,10 @@ class AnalyticsRecorder:
                 int(active_peak or 0),
                 self.db.execute("SELECT COUNT(*) FROM ticks WHERE run_id=?", (self.run_id,)).fetchone()[0],
                 self.db.execute("SELECT COUNT(*) FROM events WHERE run_id=?", (self.run_id,)).fetchone()[0],
-                int(fault_event_count),
+                len(faults),
                 faulty_now,
                 int(run["failure_target_count"] or 0) if run else 0,
-                int(applied_faults),
+                sum(fault["activated"] for fault in faults),
                 round(completed * 100.0 / total_generated, 3) if total_generated else 0.0,
                 completed_with_faults,
                 round(sum(durations) / len(durations), 3) if durations else None,
@@ -968,8 +1077,8 @@ class AnalyticsRecorder:
             return {}
         counts = self.db.execute(
             "SELECT COUNT(*) AS requests, SUM(status_code='COMPLETED') AS completed, "
-            "SUM(status_code='REJECTED') AS rejected FROM requests WHERE run_id=?",
-            (run_id,),
+            "SUM(status_code='REJECTED') AS rejected FROM requests WHERE run_id=? AND history_index=?",
+            (run_id, self._current_history_index(run_id)),
         ).fetchone()
         metric = self.db.execute("SELECT * FROM run_metrics WHERE run_id=?", (run_id,)).fetchone()
         return {
@@ -990,6 +1099,8 @@ class AnalyticsRecorder:
             "arrival_mode": run["arrival_mode"] or "deterministic",
             "arrival_rate": run["arrival_rate"],
             "arrival_seed": run["arrival_seed"],
+            "generation_start_tick": run["generation_start_tick"],
+            "generation_period": run["generation_period"],
             "random_q_enabled": bool(run["random_q_enabled"]),
             "random_q_min": run["random_q_min"],
             "random_q_max": run["random_q_max"],
@@ -1003,7 +1114,7 @@ class AnalyticsRecorder:
             """
             SELECT r.run_id,r.created_at,r.architecture,r.experiment_name,r.failure_mode,
                    r.failure_target_count,r.failure_probability,r.failure_seed,
-                   r.arrival_mode,r.arrival_rate,r.arrival_seed,
+                   r.arrival_mode,r.arrival_rate,r.arrival_seed,r.generation_start_tick,r.generation_period,
                    m.measured_tick,m.total_generated,m.completed,m.rejected,m.success_rate,
                    m.mean_duration_ticks,m.p95_duration_ticks,m.fault_event_count,
                    m.unique_faulty_neurons,m.completed_with_faults
@@ -1103,9 +1214,7 @@ class AnalyticsRecorder:
         return paths
 
     def close(self) -> None:
-        if self.db:
-            self.db.commit()
-            self.db.close()
+        self.db.close()
 
     def __enter__(self) -> "AnalyticsRecorder":
         return self

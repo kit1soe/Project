@@ -77,8 +77,8 @@ class SimulationController:
         self.arch.step_backward()
         self.notify("tick", self.arch.current_tick)
 
-    def fast_forward(self, max_ticks: int = 500) -> None:
-        self.arch.fast_forward_to_end(max_ticks=max_ticks)
+    def fast_forward(self, max_ticks: int = 500, *, on_new_tick: Optional[Callable[[], None]] = None) -> None:
+        self.arch.fast_forward_to_end(max_ticks=max_ticks, on_new_tick=on_new_tick)
         self.state = PlayState.FINISHED if self.arch.is_finished() else PlayState.PAUSED
         self.notify("state_change", self.state)
         self.notify("tick", self.arch.current_tick)
@@ -120,6 +120,11 @@ class SimulationController:
     def set_generation_ticks(self, ticks: Optional[List[int]]) -> None:
         """Установка заданных тактов генерации заявок."""
         self.arch.set_generation_ticks(ticks)
+
+    def set_periodic_generation(self, start_tick: int, period: int) -> None:
+        """Изменить расписание последующих заявок."""
+        self.arch.set_periodic_generation(start_tick, period)
+        self.notify("tick", self.arch.current_tick)
 
     def set_arrival_process(
         self,

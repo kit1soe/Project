@@ -1,15 +1,8 @@
 """
 ООП-модель нейронного самомаршрутизирующегося преобразователя (НС АЦП).
 
-Архитектура:
-- BaseArchitecture (ABC): Базовый класс для топологий НС АЦП.
-- ToroidalGridArchitecture: Тороидальная матрица 6x6.
-- RhomboidArchitecture: Ромбовидная архитектура W=[4, 6, 8, 6, 4].
-- Star8Architecture: Восьмиконечная звезда Star-8 (4 или 6 входов, глубина 4).
-- HoneycombPipelineArchitecture: Гексагональная сотовая конвейерная топология (deg=3).
-- SymmetricStar8Architecture: Изоморфная симметричная 8-лучевая звезда C8 (deg=3).
-- SimulationController: Выделенный MVC-контроллер симуляции.
-- SimulationEngine: Фасад для обратной совместимости.
+Здесь хранятся состояния нейронов и заявок, общий ход такта и история.
+Геометрия трёх топологий вынесена в topologies.py.
 """
 
 from __future__ import annotations
@@ -20,18 +13,6 @@ from dataclasses import dataclass, field
 from enum import Enum
 import math
 from typing import Any, Callable, Dict, List, Optional, Tuple
-
-RAY_COLORS = [
-    "#ab47bc",  # Луч 0: Север
-    "#ffb74d",  # Луч 1: СВ
-    "#66bb6a",  # Луч 2: Восток
-    "#26a69a",  # Луч 3: ЮВ
-    "#3f51b5",  # Луч 4: Юг
-    "#e91e63",  # Луч 5: ЮЗ
-    "#9fa8da",  # Луч 6: Запад
-    "#00bcd4",  # Луч 7: СЗ
-]
-
 
 class NeuronState(Enum):
     FREE = "Свободен"
@@ -105,7 +86,7 @@ class Request:
         self,
         request_id: int,
         q_required: int = 4,
-        input_neuron_index: Tuple[int, int] = (0, 0),
+        input_neuron_index: Optional[Tuple[int, int]] = (0, 0),
         created_at_tick: int = 0
     ):
         self.id: int = request_id
@@ -113,12 +94,13 @@ class Request:
         self.q_remaining: int = q_required
         self.service_time: int = 3 * q_required + 2
         self.remaining_service_time: int = self.service_time
-        self.input_neuron_index: Tuple[int, int] = input_neuron_index
-        self.origin_col: int = input_neuron_index[1]
+        self.input_neuron_index = input_neuron_index
+        self.origin_col = input_neuron_index[1] if input_neuron_index is not None else None
         self.created_at_tick: int = created_at_tick
 
         self.status: RequestStatus = RequestStatus.IN_PROGRESS
         self.path: List[Tuple[int, int]] = []
+        self.output_neuron: Optional[Tuple[int, int]] = None
         self.color: str = self.PALETTE[(request_id - 1) % len(self.PALETTE)]
         self.completed_at_tick: Optional[int] = None
         self.rejection_reason: Optional[str] = None
@@ -152,10 +134,11 @@ class Request:
 
 
 class Neuron:
-    def __init__(self, row: int, col: int):
+    def __init__(self, row: int, col: int, *, is_output: bool = False):
         self.row: int = row
         self.col: int = col
         self.address: Tuple[int, int] = (row, col)
+        self.is_output = is_output
         self.is_operational: bool = True
         self.pending_fault: bool = False
         # На входном нейроне выключается только источник заявок. Сам нейрон
@@ -227,6 +210,8 @@ class Neuron:
         Сбой вступит в силу ТОЛЬКО ПОСЛЕ того, как заявка завершит обслуживание
         или покинет систему по причине отказа.
         """
+        if self.is_output:
+            return False, "protected"
         if self.row == 0:
             self.input_stream_enabled = not self.input_stream_enabled
             return not self.input_stream_enabled, (
@@ -259,6 +244,7 @@ class Neuron:
             "state": self.state,
             "pending_fault": getattr(self, "pending_fault", False),
             "is_input": self.row == 0,
+            "is_output": self.is_output,
             "input_stream_enabled": self.input_stream_enabled,
             "remaining_time": self.remaining_time,
             "ticks_left": self.remaining_time,
@@ -288,12 +274,17 @@ class SimulationSnapshot:
     arrival_mode: str = ArrivalMode.DETERMINISTIC.value
     arrival_rate: float = 0.5
     arrival_seed: Optional[int] = None
+    generation_ticks: Optional[List[int]] = None
+    generation_start_tick: int = 1
+    generation_period: int = 2
+    poisson_schedule: Dict[int, int] = field(default_factory=dict)
     input_cursor: int = 0
     random_q_enabled: bool = False
     random_q_min: int = 2
     random_q_max: int = 4
     random_q_seed: Optional[int] = None
     random_q_values: List[int] = field(default_factory=list)
+    return_to_origin: Optional[bool] = None
 
 
 class BaseArchitecture(abc.ABC):
@@ -301,6 +292,8 @@ class BaseArchitecture(abc.ABC):
     Абстрактный суперкласс для топологий НС АЦП.
     Инкапсулирует потактовую симуляцию, историю (Memento), управление сбоями и снапшотами.
     """
+
+    requires_output = False
 
     def __init__(
         self,
@@ -315,6 +308,8 @@ class BaseArchitecture(abc.ABC):
         self.single_use: bool = single_use
         self.return_to_origin: bool = return_to_origin
         self.generation_ticks: Optional[List[int]] = list(generation_ticks) if generation_ticks is not None else None
+        self.generation_start_tick: int = 1
+        self.generation_period: int = 2
         self.arrival_mode: str = ArrivalMode.DETERMINISTIC.value
         self.arrival_rate: float = 0.5
         self.arrival_seed: Optional[int] = None
@@ -342,10 +337,15 @@ class BaseArchitecture(abc.ABC):
         self.neurons_map: Dict[Tuple[int, int], Neuron] = {}
 
     def set_return_to_origin(self, val: bool) -> None:
-        """Переключение режима маршрутизации: True - возврат в свою ячейку, False - идти вниз при смещении."""
-        self.return_to_origin = bool(val)
-        mode_str = "возврат в исходную ячейку" if self.return_to_origin else "движение вниз при смещении (без возврата)"
+        """Переключить приоритет маршрутизации на последующих тактах."""
+        mode = bool(val)
+        if self.return_to_origin == mode:
+            return
+        self.truncate_future()
+        self.return_to_origin = mode
+        mode_str = "приоритет возврата в исходный столбец" if mode else "движение вниз по новому столбцу"
         self.log_event("SYS", f"Режим маршрутизации: {mode_str}.")
+        self._update_current_snapshot([self.logs[-1]])
 
     def set_generation_ticks(self, ticks: Optional[List[int]]) -> None:
         """Установка детерминированного расписания заявок.
@@ -362,10 +362,32 @@ class BaseArchitecture(abc.ABC):
             if ticks is not None
             else None
         )
+        if ticks is None:
+            self.generation_start_tick = 1
+            self.generation_period = 2
         self.arrival_seed = None
         ticks_str = f"такты {self.generation_ticks}" if self.generation_ticks is not None else "нечетные такты"
         log_start = len(self.logs)
         self.log_event("SYS", f"Расписание генерации заявок: {ticks_str}.")
+        if self.history:
+            self._update_current_snapshot(self.logs[log_start:])
+
+    def set_periodic_generation(self, start_tick: int, period: int) -> None:
+        """Настроить первый такт и период поступления заявок без сброса симуляции."""
+        start_tick = int(start_tick)
+        period = int(period)
+        if start_tick < 1 or period < 1:
+            raise ValueError("Первый такт и период должны быть положительными")
+
+        self.truncate_future()
+        log_start = len(self.logs)
+        self.arrival_mode = ArrivalMode.DETERMINISTIC.value
+        self.arrival_seed = None
+        self.poisson_schedule = {}
+        self.generation_ticks = None
+        self.generation_start_tick = start_tick
+        self.generation_period = period
+        self.log_event("SYS", f"Появление заявок: первый такт {start_tick}, период {period}.")
         if self.history:
             self._update_current_snapshot(self.logs[log_start:])
 
@@ -419,7 +441,10 @@ class BaseArchitecture(abc.ABC):
         else:
             self.arrival_rate = float(rate)
             self.poisson_schedule = {}
-            ticks_str = f"такты {self.generation_ticks}" if self.generation_ticks is not None else "нечетные такты"
+            ticks_str = (
+                f"такты {self.generation_ticks}" if self.generation_ticks is not None
+                else f"первый такт {self.generation_start_tick}, период {self.generation_period}"
+            )
             self.log_event("SYS", f"Детерминированный поток заявок: {ticks_str}.")
 
         if self.history:
@@ -432,6 +457,8 @@ class BaseArchitecture(abc.ABC):
             "rate": self.arrival_rate,
             "seed": self.arrival_seed,
             "generation_ticks": list(self.generation_ticks) if self.generation_ticks is not None else None,
+            "generation_start_tick": self.generation_start_tick,
+            "generation_period": self.generation_period,
             "schedule": dict(self.poisson_schedule),
         }
 
@@ -460,7 +487,7 @@ class BaseArchitecture(abc.ABC):
             self.random_q_seed = seed if seed is not None else random.SystemRandom().randrange(2**63)
             rng = random.Random(self.random_q_seed)
             self.random_q_values = [rng.randint(lower, upper) for _ in range(self.total_initial_requests)]
-            self.log_event("SYS", f"Случайная разрядность каждой заявки: q={lower}..{upper}.")
+            self.log_event("SYS", "Для каждой заявки выбирается своя разрядность.")
         else:
             self.random_q_seed = None
             self.random_q_values = []
@@ -519,19 +546,20 @@ class BaseArchitecture(abc.ABC):
                 return False
         return self.current_tick > 0 and all(r.is_finished() for r in self.all_requests)
 
+    def _arrivals_due(self, tick: int) -> int:
+        if self.arrival_mode == ArrivalMode.POISSON.value:
+            return self.poisson_schedule.get(tick, 0)
+        if self.generation_ticks is not None:
+            return int(tick in self.generation_ticks)
+        return int(tick >= self.generation_start_tick and
+                   (tick - self.generation_start_tick) % self.generation_period == 0)
+
     def inject_initial_requests(self, tick: int) -> List[Request]:
         if self.next_input_idx >= self.total_initial_requests:
             return []
-
-        if self.arrival_mode == ArrivalMode.POISSON.value:
-            requested_count = self.poisson_schedule.get(tick, 0)
-        else:
-            should_generate = (
-                (tick in self.generation_ticks)
-                if self.generation_ticks is not None
-                else (tick % 2 == 1)
-            )
-            requested_count = 1 if should_generate else 0
+        requested_count = self._arrivals_due(tick)
+        if not requested_count:
+            return []
 
         input_neurons = sorted((n for n in self.all_neurons() if n.row == 0), key=lambda n: n.col)
         if not input_neurons or not any(n.input_stream_enabled for n in input_neurons):
@@ -545,22 +573,18 @@ class BaseArchitecture(abc.ABC):
                 entry = input_neurons[index]
                 if entry.input_stream_enabled:
                     break
-            req_id = self.next_input_idx + 1
-            required_q = (
-                self.random_q_values[self.next_input_idx]
-                if self.random_q_enabled and self.next_input_idx < len(self.random_q_values)
-                else self.q_required
-            )
-            self.next_input_idx += 1
-            requests.append(
-                Request(
-                    request_id=req_id,
-                    q_required=required_q,
-                    input_neuron_index=entry.address,
-                    created_at_tick=tick,
-                )
-            )
+            requests.append(self._new_request(entry, tick))
         return requests
+
+    def _new_request(self, entry: Optional[Neuron], tick: int) -> Request:
+        index = self.next_input_idx
+        required_q = (
+            self.random_q_values[index]
+            if self.random_q_enabled and index < len(self.random_q_values)
+            else self.q_required
+        )
+        self.next_input_idx += 1
+        return Request(index + 1, required_q, entry.address if entry else None, tick)
 
     def log_event(self, event_type: str, message: str) -> None:
         self.logs.append({
@@ -573,24 +597,25 @@ class BaseArchitecture(abc.ABC):
         if self.current_history_index < len(self.history) - 1:
             self.history = self.history[:self.current_history_index + 1]
             self.logs = [entry for entry in self.logs if entry["tick"] <= self.current_tick]
-            self.scheduled_faults = {
-                tick: list(addresses)
-                for tick, addresses in self.scheduled_faults.items()
-                if tick <= self.current_tick
-            }
 
     def _record_snapshot(self, new_logs: List[Dict[str, str]]) -> None:
-        grid_data = {
-            n.address: n.get_display_info()
-            for n in self.all_neurons()
-        }
-        active = sum(1 for req in self.all_requests if req.status == RequestStatus.IN_PROGRESS)
+        if not self.record_history and self.history:
+            return
+        self.history.append(self._make_snapshot(new_logs))
+        self.current_history_index = len(self.history) - 1
 
-        snapshot = SimulationSnapshot(
+    def _update_current_snapshot(self, new_logs: Optional[List[Dict[str, str]]] = None) -> None:
+        index = self.current_history_index
+        if self.history and index < len(self.history):
+            logs = self.history[index].new_logs + (new_logs or [])
+            self.history[index] = self._make_snapshot(logs)
+
+    def _make_snapshot(self, new_logs: List[Dict[str, str]]) -> SimulationSnapshot:
+        return SimulationSnapshot(
             tick=self.current_tick,
-            neurons_state=grid_data,
+            neurons_state={neuron.address: neuron.get_display_info() for neuron in self.all_neurons()},
             requests=copy.deepcopy(self.all_requests),
-            active_count=active,
+            active_count=sum(req.status == RequestStatus.IN_PROGRESS for req in self.all_requests),
             completed_count=self.completed_count,
             rejected_count=self.rejected_count,
             total_generated=self.total_generated,
@@ -600,50 +625,17 @@ class BaseArchitecture(abc.ABC):
             arrival_mode=self.arrival_mode,
             arrival_rate=self.arrival_rate,
             arrival_seed=self.arrival_seed,
+            generation_ticks=list(self.generation_ticks) if self.generation_ticks is not None else None,
+            generation_start_tick=self.generation_start_tick,
+            generation_period=self.generation_period,
+            poisson_schedule=dict(self.poisson_schedule),
             input_cursor=self.input_cursor,
             random_q_enabled=self.random_q_enabled,
             random_q_min=self.random_q_min,
             random_q_max=self.random_q_max,
             random_q_seed=self.random_q_seed,
             random_q_values=list(self.random_q_values),
-        )
-        if not self.record_history and self.history:
-            return
-        self.history.append(snapshot)
-        self.current_history_index = len(self.history) - 1
-
-    def _update_current_snapshot(self, new_logs: Optional[List[Dict[str, str]]] = None) -> None:
-        if not self.history or self.current_history_index >= len(self.history):
-            return
-        grid_data = {
-            n.address: n.get_display_info()
-            for n in self.all_neurons()
-        }
-        active = sum(1 for req in self.all_requests if req.status == RequestStatus.IN_PROGRESS)
-        curr = self.history[self.current_history_index]
-        snapshot_logs = list(curr.new_logs)
-        if new_logs:
-            snapshot_logs.extend(new_logs)
-        self.history[self.current_history_index] = SimulationSnapshot(
-            tick=self.current_tick,
-            neurons_state=grid_data,
-            requests=copy.deepcopy(self.all_requests),
-            active_count=active,
-            completed_count=self.completed_count,
-            rejected_count=self.rejected_count,
-            total_generated=self.total_generated,
-            new_logs=snapshot_logs,
-            next_input_idx=self.next_input_idx,
-            scheduled_faults=copy.deepcopy(self.scheduled_faults),
-            arrival_mode=self.arrival_mode,
-            arrival_rate=self.arrival_rate,
-            arrival_seed=self.arrival_seed,
-            input_cursor=self.input_cursor,
-            random_q_enabled=self.random_q_enabled,
-            random_q_min=self.random_q_min,
-            random_q_max=self.random_q_max,
-            random_q_seed=self.random_q_seed,
-            random_q_values=list(self.random_q_values),
+            return_to_origin=self.return_to_origin,
         )
 
     def _restore_from_snapshot(self, s: SimulationSnapshot) -> None:
@@ -657,12 +649,19 @@ class BaseArchitecture(abc.ABC):
         self.arrival_mode = getattr(s, "arrival_mode", self.arrival_mode)
         self.arrival_rate = getattr(s, "arrival_rate", self.arrival_rate)
         self.arrival_seed = getattr(s, "arrival_seed", self.arrival_seed)
+        ticks = getattr(s, "generation_ticks", self.generation_ticks)
+        self.generation_ticks = list(ticks) if ticks is not None else None
+        self.generation_start_tick = getattr(s, "generation_start_tick", 1)
+        self.generation_period = getattr(s, "generation_period", 2)
+        self.poisson_schedule = dict(getattr(s, "poisson_schedule", self.poisson_schedule))
         self.input_cursor = getattr(s, "input_cursor", 0)
         self.random_q_enabled = getattr(s, "random_q_enabled", False)
         self.random_q_min = getattr(s, "random_q_min", 2)
         self.random_q_max = getattr(s, "random_q_max", self.q_required)
         self.random_q_seed = getattr(s, "random_q_seed", None)
         self.random_q_values = list(getattr(s, "random_q_values", []))
+        if s.return_to_origin is not None:
+            self.return_to_origin = s.return_to_origin
 
         is_dict = isinstance(s.neurons_state, dict)
         for n in self.all_neurons():
@@ -690,11 +689,11 @@ class BaseArchitecture(abc.ABC):
                 n.current_request = next((rq for rq in self.all_requests if rq.id == req_id), None) if req_id else None
 
     def toggle_neuron_fault(self, row: int, col: int) -> bool:
+        neuron = self.get_neuron((row, col))
+        if neuron is None or neuron.is_output:
+            return False
         self.truncate_future()
         log_start = len(self.logs)
-        neuron = self.get_neuron((row, col))
-        if not neuron:
-            return False
         is_fault_active, status = neuron.toggle_fault()
 
         if status == "input_disabled":
@@ -707,11 +706,11 @@ class BaseArchitecture(abc.ABC):
             req_id = neuron.current_request.id if neuron.current_request else "?"
             self.log_event(
                 "FAULT",
-                f"Сбой узла {neuron.address} отложен: нейрон неуязвим во время обработки заявки #{req_id}. "
-                f"Сбой вступит в силу после освобождения узла."
+                f"Неисправность узла {neuron.address} отложена: нейрон обрабатывает заявку #{req_id}. "
+                "Неисправность вступит в силу после освобождения узла."
             )
         elif status == "cancelled_pending":
-            self.log_event("SYS", f"Отложенный сбой узла {neuron.address} отменен.")
+            self.log_event("SYS", f"Отложенная неисправность узла {neuron.address} отменена.")
         elif status == "immediate":
             self.log_event("FAULT", f"Нейрон {neuron.address} переведен в неисправное состояние.")
 
@@ -721,10 +720,7 @@ class BaseArchitecture(abc.ABC):
 
     def randomize_faults(self, count: int = 1, probability: float = 1.0, seed: Optional[int] = None) -> List[Tuple[int, int]]:
         """Inject random faults; busy neurons receive a deferred pending_fault."""
-        rng = random.Random(seed)
-        candidates = [n for n in self.all_neurons() if n.row != 0 and n.is_operational and not n.pending_fault]
-        rng.shuffle(candidates)
-        selected = [n for n in candidates[:max(0, count)] if rng.random() <= max(0.0, min(1.0, probability))]
+        selected = self._select_fault_targets(count, probability, random.Random(seed))
         if not selected:
             return []
         self.truncate_future()
@@ -733,7 +729,7 @@ class BaseArchitecture(abc.ABC):
         for neuron in selected:
             active, status = neuron.toggle_fault()
             if status == "pending":
-                self.log_event("FAULT", f"Случайный сбой {neuron.address} отложен до завершения текущей заявки.")
+                self.log_event("FAULT", f"Неисправность нейрона {neuron.address} отложена до его освобождения.")
             elif active:
                 self.log_event("FAULT", f"Случайная неисправность: нейрон {neuron.address} переведен в неисправное состояние.")
             if status != "cancelled_pending":
@@ -741,6 +737,28 @@ class BaseArchitecture(abc.ABC):
         if changed:
             self._update_current_snapshot(self.logs[log_start:])
         return changed
+
+    def _fault_candidates(self, *, exclude_scheduled: bool = False) -> List[Neuron]:
+        scheduled = {
+            address for addresses in self.scheduled_faults.values() for address in addresses
+        } if exclude_scheduled else set()
+        return [
+            neuron for neuron in self.all_neurons()
+            if neuron.row != 0 and not neuron.is_output and neuron.is_operational and not neuron.pending_fault
+            and neuron.address not in scheduled
+        ]
+
+    def fault_candidate_count(self, *, exclude_scheduled: bool = False) -> int:
+        return len(self._fault_candidates(exclude_scheduled=exclude_scheduled))
+
+    def _select_fault_targets(
+        self, count: int, probability: float, rng: random.Random, *, exclude_scheduled: bool = False,
+    ) -> List[Neuron]:
+        if count <= 0 or probability <= 0:
+            return []
+        candidates = self._fault_candidates(exclude_scheduled=exclude_scheduled)
+        rng.shuffle(candidates)
+        return [neuron for neuron in candidates[:count] if rng.random() < probability]
 
     def schedule_random_faults(
         self,
@@ -755,10 +773,7 @@ class BaseArchitecture(abc.ABC):
         finishes its current request and only then becomes faulty.
         """
         rng = random.Random(seed)
-        candidates = [n for n in self.all_neurons() if n.row != 0 and n.is_operational and not n.pending_fault]
-        rng.shuffle(candidates)
-        probability = max(0.0, min(1.0, probability))
-        selected = [n for n in candidates[:max(0, count)] if rng.random() <= probability]
+        selected = self._select_fault_targets(count, probability, rng, exclude_scheduled=True)
         if not selected:
             return {}
 
@@ -774,7 +789,8 @@ class BaseArchitecture(abc.ABC):
         for index, neuron in enumerate(selected):
             tick = future_ticks[index % len(future_ticks)]
             plan.setdefault(tick, []).append(neuron.address)
-        self.scheduled_faults.update(plan)
+        for tick, addresses in plan.items():
+            self.scheduled_faults.setdefault(tick, []).extend(addresses)
         log_start = len(self.logs)
         total = sum(len(addresses) for addresses in plan.values())
         self.log_event(
@@ -789,11 +805,11 @@ class BaseArchitecture(abc.ABC):
         addresses = self.scheduled_faults.pop(tick, [])
         for address in addresses:
             neuron = self.get_neuron(address)
-            if neuron is not None and neuron.row == 0:
-                self.log_event("FAULT_SKIP", f"Плановая неисправность {address} пропущена: входной нейрон не может стать неисправным.")
+            if neuron is not None and (neuron.row == 0 or neuron.is_output):
+                self.log_event("SYS", f"Плановая неисправность {address} пропущена: нейрон защищён.")
                 continue
-            if neuron is None or not neuron.is_operational and neuron.state == NeuronState.FAULTY:
-                self.log_event("FAULT_SKIP", f"Плановый отказ {address} пропущен: узел уже неисправен.")
+            if neuron is None or not neuron.is_operational or neuron.pending_fault:
+                self.log_event("FAULT_SKIP", f"Плановый отказ {address} пропущен: узел недоступен или уже ожидает отказа.")
                 continue
             active, status = neuron.toggle_fault()
             if status == "pending":
@@ -830,15 +846,20 @@ class BaseArchitecture(abc.ABC):
             else:
                 if entry:
                     entry.record_unprocessed()
-                req.mark_rejected(self.current_tick, f"Вход {req.input_neuron_index} недоступен")
+                reason = (
+                    "Нет доступного входа в такт поступления" if req.input_neuron_index is None
+                    else f"Вход {req.input_neuron_index} недоступен"
+                )
+                req.mark_rejected(self.current_tick, reason)
                 self.rejected_count += 1
-                self.log_event("REJECT", f"Отказ: вход {req.input_neuron_index} недоступен для заявки #{req.id}.")
+                self.log_event("REJECT", f"Заявка #{req.id} отклонена. {reason}.")
 
         # 2. Продвижение конвейера (для заявок с q_remaining > 0, исключая только что вошедшие)
         active_pipeline_reqs = [
             r for r in self.all_requests
-            if r.status == RequestStatus.IN_PROGRESS and r.q_remaining > 0 and r not in new_injected
+            if r.status == RequestStatus.IN_PROGRESS and self._needs_route_step(r) and r not in new_injected
         ]
+        waiting = set()
 
         for req in active_pipeline_reqs:
             last_pos = req.path[-1]
@@ -850,57 +871,81 @@ class BaseArchitecture(abc.ABC):
             routed = False
             for target_neuron, direction in candidates:
                 if target_neuron.can_accept(self.single_use):
-                    stage = req.q_required - req.q_remaining + 1
+                    stage = req.q_required - req.q_remaining + 1 if req.q_remaining else 0
                     target_neuron.accept_request(req, stage)
                     routed = True
                     self.log_event(
                         "ROUTE",
                         f"Заявка #{req.id}: {last_neuron.address} -> {target_neuron.address} ({direction}). Осталось занять: {req.q_remaining}."
                     )
-                    if req.is_pipeline_built():
-                        self.log_event("BUILT", f"Заявка #{req.id}: цепочка {req.q_required} ОИН построена! {req.get_path_string()}")
+                    if not self._needs_route_step(req):
+                        self._on_route_built(req, target_neuron)
                     break
 
             if not routed:
-                req.mark_rejected(self.current_tick, "Все кандидаты на следующем слое недоступны")
-                self.rejected_count += 1
-                self.log_event("REJECT", f"Отказ: Заявка #{req.id} сброшена из-за тупика в {last_neuron.address}.")
-                for pos in req.path:
-                    n = self.get_neuron(pos)
-                    if n:
-                        n.record_unprocessed()
-                        was_pending = getattr(n, "pending_fault", False)
-                        n.release_aborted()
-                        if was_pending:
-                            self.log_event("FAULT", f"Нейрон {n.address} переведен в СБОЙ (отложенный сбой вступил в силу после ухода заявки #{req.id} по отказу).")
+                if self._can_wait_for_route(req, candidates):
+                    waiting.add(req.id)
+                else:
+                    self._reject_at_neuron(req, last_neuron)
 
         # 3. Потактовый декремент времени обслуживания
         active_computing_reqs = [
             r for r in self.all_requests
-            if r.status == RequestStatus.IN_PROGRESS
+            if r.status == RequestStatus.IN_PROGRESS and r.id not in waiting
         ]
 
         for req in active_computing_reqs:
-            req.remaining_service_time -= 1
-            for pos in req.path:
-                n = self.get_neuron(pos)
-                if n and n.current_request == req:
-                    n.remaining_time = max(0, req.remaining_service_time)
-
-            if req.remaining_service_time <= 0:
-                req.mark_completed(self.current_tick)
-                self.completed_count += 1
-                self.log_event("DONE", f"Заявка #{req.id} завершена успешно. Путь: {req.get_path_string()}")
-                for pos in req.path:
-                    n = self.get_neuron(pos)
-                    if n and n.current_request == req:
-                        was_pending = getattr(n, "pending_fault", False)
-                        n.finalize_computation(self.single_use)
-                        if was_pending:
-                            self.log_event("FAULT", f"Нейрон {n.address} переведен в СБОЙ (отложенный сбой вступил в силу после завершения заявки #{req.id}).")
+            self._process_request_tick(req)
 
         new_logs = self.logs[cycle_logs_start:]
         self._record_snapshot(new_logs)
+
+    def _needs_route_step(self, request: Request) -> bool:
+        return request.q_remaining > 0
+
+    def _on_route_built(self, request: Request, last_neuron: Neuron) -> None:
+        self.log_event("BUILT", f"Заявка #{request.id}: цепочка ОИН построена. {request.get_path_string()}")
+
+    def _can_wait_for_route(self, request: Request, candidates: List[Tuple[Neuron, str]]) -> bool:
+        return False
+
+    def _reject_at_neuron(self, request: Request, neuron: Neuron) -> None:
+        request.mark_rejected(self.current_tick, "Все кандидаты на следующем слое недоступны")
+        self.rejected_count += 1
+        self.log_event("REJECT", f"Заявка #{request.id} отклонена: тупик в {neuron.address}.")
+        for address in request.path:
+            node = self.get_neuron(address)
+            if node is not None and node.current_request is request:
+                node.record_unprocessed()
+                was_pending = node.pending_fault
+                node.release_aborted()
+                if was_pending:
+                    self.log_event("FAULT", f"Нейрон {address} переведен в неисправное состояние после отказа заявки #{request.id}.")
+
+    def _process_request_tick(self, request: Request) -> None:
+        request.remaining_service_time -= 1
+        for address in request.path:
+            neuron = self.get_neuron(address)
+            if neuron is not None and neuron.current_request is request:
+                neuron.remaining_time = request.remaining_service_time
+
+        if request.remaining_service_time == 0:
+            self._complete_request(request)
+
+    def _complete_request(self, request: Request) -> None:
+        request.mark_completed(self.current_tick)
+        self.completed_count += 1
+        self.log_event("DONE", f"Заявка #{request.id} завершена успешно. Путь: {request.get_path_string()}")
+        self._release_processed_neurons(request, request.path)
+
+    def _release_processed_neurons(self, request: Request, path: List[Tuple[int, int]]) -> None:
+        for address in path:
+            neuron = self.get_neuron(address)
+            if neuron is not None and neuron.current_request is request:
+                was_pending = neuron.pending_fault
+                neuron.finalize_computation(self.single_use)
+                if was_pending:
+                    self.log_event("FAULT", f"Нейрон {address} переведен в неисправное состояние после освобождения.")
 
     def step_forward(self) -> None:
         if self.current_history_index < len(self.history) - 1:
@@ -914,12 +959,13 @@ class BaseArchitecture(abc.ABC):
             self.current_history_index -= 1
             self._restore_from_snapshot(self.history[self.current_history_index])
 
-    def fast_forward_to_end(self, max_ticks: int = 500) -> None:
+    def fast_forward_to_end(self, max_ticks: int = 500, *, on_new_tick: Optional[Callable[[], None]] = None) -> None:
         while not self.is_finished() and max_ticks > 0:
+            is_new_tick = self.current_history_index >= len(self.history) - 1
             self.step_forward()
+            if on_new_tick is not None and is_new_tick:
+                on_new_tick()
             max_ticks -= 1
-        if self.record_history:
-            self.go_to_history_tick(len(self.history) - 1)
 
     def go_to_history_tick(self, idx: int) -> None:
         if 0 <= idx < len(self.history):
@@ -942,998 +988,12 @@ class BaseArchitecture(abc.ABC):
         self.log_event("SYS", "Сброс архитектуры к начальному состоянию.")
 
 
-class ToroidalGridArchitecture(BaseArchitecture):
-    """
-    Тороидальная матричная архитектура 6x6.
-    Закольцована только по горизонтали (по вертикали закольцовывание отсутствует).
-    Поддерживает переключение между режимами:
-    - return_to_origin=True: нейрон возвращается в свою ячейку (маятниковый возврат к исходному каналу).
-    - return_to_origin=False: нейрон не возвращается (идет вниз при смещении).
-    """
-
-    def __init__(
-        self,
-        rows: int = 6,
-        cols: int = 6,
-        q_required: int = 4,
-        total_initial_requests: int = 6,
-        single_use: bool = False,
-        return_to_origin: bool = True,
-        generation_ticks: Optional[List[int]] = None
-    ):
-        super().__init__(
-            q_required=q_required,
-            total_initial_requests=total_initial_requests,
-            single_use=single_use,
-            return_to_origin=return_to_origin,
-            generation_ticks=generation_ticks
-        )
-        self.rows: int = rows
-        self.cols: int = cols
-        self.neurons: List[List[Neuron]] = []
-        self.reset_topology()
-        self._record_snapshot([])
-        self.log_event("SYS", f"Инициализация тора {rows}x{cols}: {total_initial_requests} заявок, q={q_required}, return_to_origin={return_to_origin}.")
-
-    @property
-    def input_columns_count(self) -> int:
-        return self.cols
-
-    def reset_topology(self) -> None:
-        self.neurons = [
-            [Neuron(r, c) for c in range(self.cols)]
-            for r in range(self.rows)
-        ]
-        self.neurons_map = {n.address: n for row in self.neurons for n in row}
-        self.next_input_idx = 0
-
-    def get_candidate_neighbors(self, neuron: Neuron, request: Request) -> List[Tuple[Neuron, str]]:
-        if neuron.row >= self.rows - 1:
-            return []
-        next_row = neuron.row + 1
-        cur_col = neuron.col
-        orig_col = request.origin_col
-
-        col_center = cur_col
-        col_left = (cur_col - 1) % self.cols
-        col_right = (cur_col + 1) % self.cols
-
-        n_center = self.neurons[next_row][col_center]
-        n_left = self.neurons[next_row][col_left]
-        n_right = self.neurons[next_row][col_right]
-
-        if cur_col == orig_col or not self.return_to_origin:
-            return [
-                (n_center, "центр (прямо вниз)"),
-                (n_left, "лево"),
-                (n_right, "право")
-            ]
-
-        # Режим с возвратом в исходную ячейку (маятниковый возврат к исходному каналу)
-        dist_left = (cur_col - orig_col) % self.cols
-        dist_right = (orig_col - cur_col) % self.cols
-
-        if dist_left < dist_right:
-            return [
-                (n_left, "возврат к каналу (влево)"),
-                (n_center, "продолжение смещения (центр)"),
-                (n_right, "маневр вправо")
-            ]
-        else:
-            return [
-                (n_right, "возврат к каналу (вправо)"),
-                (n_center, "продолжение смещения (центр)"),
-                (n_left, "маневр влево")
-            ]
-
-    def get_topology_info(self) -> Dict[str, Any]:
-        nodes = []
-        for r in range(self.rows):
-            for c in range(self.cols):
-                nodes.append({
-                    "address": (r, c),
-                    "label": f"[{r}, {c}]",
-                    "row": r,
-                    "col": c,
-                    "x": (c + 0.5) / self.cols,
-                    "y": (r + 0.5) / self.rows,
-                    "is_input": (r == 0)
-                })
-
-        edges = []
-        for r in range(self.rows - 1):
-            next_r = r + 1
-            for c in range(self.cols):
-                edges.append({"from": (r, c), "to": (next_r, c), "type": "primary", "color": "#00bcd4"})
-                edges.append({
-                    "from": (r, c), "to": (next_r, (c - 1) % self.cols),
-                    "type": "lateral", "color": "#546e7a",
-                    "wrap": self.cols > 2 and c == 0,
-                })
-                edges.append({
-                    "from": (r, c), "to": (next_r, (c + 1) % self.cols),
-                    "type": "lateral", "color": "#546e7a",
-                    "wrap": self.cols > 2 and c == self.cols - 1,
-                })
-
-        return {
-            "type": "toroidal_grid",
-            "name": f"Тороидальная матрица {self.rows}x{self.cols}",
-            "rows": self.rows,
-            "cols": self.cols,
-            "nodes": nodes,
-            "edges": edges,
-            "wrap_horizontal": True
-        }
-
-
-def _layer_offset(widths: List[int], row: int) -> int:
-    """Номер первого столбца слоя в общей вертикальной сетке."""
-    return (max(widths) - widths[row]) // 2
-
-
-def _downward_columns(widths: List[int], row: int, col: int) -> List[Tuple[int, str, bool]]:
-    """Три связи вниз: вертикаль и два соседа с замыканием по краям."""
-    if row >= len(widths) - 1:
-        return []
-    vertical = _layer_offset(widths, row) + col - _layer_offset(widths, row + 1)
-    next_width = widths[row + 1]
-    # В сужающемся слое у крайнего узла вертикали может не быть: первым
-    # пробуем ближайший узел, затем его левого и правого соседа по кольцу.
-    center = max(0, min(next_width - 1, vertical))
-    return [
-        (center, "прямо вниз" if center == vertical else "вниз к ближайшему узлу", False),
-        ((center - 1) % next_width,
-         "обход вниз-влево через край" if center == 0 else "обход вниз-влево", center == 0),
-        ((center + 1) % next_width,
-         "обход вниз-вправо через край" if center == next_width - 1 else "обход вниз-вправо",
-         center == next_width - 1),
-    ]
-
-
-def _validate_layer_widths(widths: List[int]) -> None:
-    if not widths or widths[0] < 1 or any(width < 3 for width in widths[1:]):
-        raise ValueError("Каждый следующий слой должен содержать минимум три узла для трёх связей")
-
-
-class PyramidalArchitecture(BaseArchitecture):
-    """
-    Пирамидальная архитектура НС АЦП.
-    Ширина слоев расширяется сверху вниз (W = [4, 5, 6, 7, 8]).
-    Заявка идёт вертикально вниз, при неисправности — на соседний узел
-    следующего слоя. Крайние узлы соединены с противоположным краем.
-    Параметр return_to_origin сохранён для совместимости и игнорируется.
-    """
-    DEFAULT_WIDTHS = [4, 5, 6, 7, 8]
-
-    def __init__(
-        self,
-        widths: Optional[List[int]] = None,
-        q_required: int = 4,
-        total_initial_requests: int = 4,
-        single_use: bool = False,
-        return_to_origin: bool = False,
-        generation_ticks: Optional[List[int]] = None
-    ):
-        super().__init__(
-            q_required=q_required,
-            total_initial_requests=total_initial_requests,
-            single_use=single_use,
-            return_to_origin=False,
-            generation_ticks=generation_ticks
-        )
-        self.widths = list(widths or self.DEFAULT_WIDTHS)
-        _validate_layer_widths(self.widths)
-        self.rows = len(self.widths)
-        self.neurons: List[List[Neuron]] = []
-        self.reset_topology()
-        self._record_snapshot([])
-        self.log_event("SYS", f"Инициализация пирамиды W={self.widths}: {total_initial_requests} заявок, q={q_required}, движение вертикально вниз.")
-
-    def set_return_to_origin(self, val: bool) -> None:
-        """В пирамиде сохраняется вертикальное движение после обхода."""
-        super().set_return_to_origin(False)
-
-    @property
-    def input_columns_count(self) -> int:
-        return self.widths[0]
-
-    def reset_topology(self) -> None:
-        self.neurons = [
-            [Neuron(r, c) for c in range(w)]
-            for r, w in enumerate(self.widths)
-        ]
-        self.neurons_map = {n.address: n for row in self.neurons for n in row}
-        self.next_input_idx = 0
-
-    def get_candidate_neighbors(self, neuron: Neuron, request: Request) -> List[Tuple[Neuron, str]]:
-        return [
-            (self.neurons[neuron.row + 1][col], direction)
-            for col, direction, _ in _downward_columns(self.widths, neuron.row, neuron.col)
-        ]
-
-    def get_topology_info(self) -> Dict[str, Any]:
-        nodes, edges = [], []
-        max_w = max(self.widths)
-
-        for r, w in enumerate(self.widths):
-            for c in range(w):
-                x = (_layer_offset(self.widths, r) + c + 0.5) / max_w
-                nodes.append({
-                    "address": (r, c),
-                    "label": f"[{r}, {c}]",
-                    "row": r,
-                    "col": c,
-                    "x": x,
-                    "y": (r + 0.5) / self.rows,
-                    "is_input": (r == 0)
-                })
-
-                if r < self.rows - 1:
-                    for index, (nc, _, wraps) in enumerate(_downward_columns(self.widths, r, c)):
-                        kind = "primary" if index == 0 else "lateral"
-                        edges.append({
-                            "from": (r, c),
-                            "to": (r + 1, nc),
-                            "type": kind,
-                            "color": "#4fc3f7" if kind == "primary" else "#555555",
-                            "wrap": wraps,
-                        })
-
-        return {
-            "type": "pyramidal",
-            "name": f"Пирамидальная архитектура ({'-'.join(map(str, self.widths))})",
-            "widths": self.widths,
-            "rows": self.rows,
-            "nodes": nodes,
-            "edges": edges,
-            "wrap_horizontal": True
-        }
-
-
-class RhomboidArchitecture(BaseArchitecture):
-    """
-    Ромбовидная архитектура НС АЦП.
-    Ширина слоев расширяется от входа к центру, затем сужается к выходу: W = [4, 6, 8, 6, 4].
-    Заявка идёт вертикально вниз; соседние узлы следующего слоя образуют
-    кольцо, поэтому край связан с противоположным краем.
-    Параметр return_to_origin сохранён для совместимости и игнорируется.
-    """
-    DEFAULT_WIDTHS = [4, 6, 8, 6, 4]
-
-    def __init__(
-        self,
-        widths: Optional[List[int]] = None,
-        q_required: int = 4,
-        total_initial_requests: int = 4,
-        single_use: bool = False,
-        return_to_origin: bool = False,
-        generation_ticks: Optional[List[int]] = None
-    ):
-        super().__init__(
-            q_required=q_required,
-            total_initial_requests=total_initial_requests,
-            single_use=single_use,
-            return_to_origin=False,
-            generation_ticks=generation_ticks
-        )
-        self.widths = list(widths or self.DEFAULT_WIDTHS)
-        _validate_layer_widths(self.widths)
-        self.rows = len(self.widths)
-        self.neurons: List[List[Neuron]] = []
-        self.reset_topology()
-        self._record_snapshot([])
-        self.log_event("SYS", f"Инициализация ромба W={self.widths}: {total_initial_requests} заявок, q={q_required}, движение вертикально вниз.")
-
-    def set_return_to_origin(self, val: bool) -> None:
-        """В ромбе сохраняется вертикальное движение после обхода."""
-        super().set_return_to_origin(False)
-
-    @property
-    def input_columns_count(self) -> int:
-        return self.widths[0]
-
-    def reset_topology(self) -> None:
-        self.neurons = [
-            [Neuron(r, c) for c in range(w)]
-            for r, w in enumerate(self.widths)
-        ]
-        self.neurons_map = {n.address: n for row in self.neurons for n in row}
-        self.next_input_idx = 0
-
-    def get_candidate_neighbors(self, neuron: Neuron, request: Request) -> List[Tuple[Neuron, str]]:
-        return [
-            (self.neurons[neuron.row + 1][col], direction)
-            for col, direction, _ in _downward_columns(self.widths, neuron.row, neuron.col)
-        ]
-
-    def get_topology_info(self) -> Dict[str, Any]:
-        nodes, edges = [], []
-        max_w = max(self.widths)
-
-        for r, w in enumerate(self.widths):
-            for c in range(w):
-                x = (_layer_offset(self.widths, r) + c + 0.5) / max_w
-                nodes.append({
-                    "address": (r, c),
-                    "label": f"[{r}, {c}]",
-                    "row": r,
-                    "col": c,
-                    "x": x,
-                    "y": (r + 0.5) / self.rows,
-                    "is_input": (r == 0)
-                })
-
-                if r < self.rows - 1:
-                    for index, (nc, _, wraps) in enumerate(_downward_columns(self.widths, r, c)):
-                        kind = "primary" if index == 0 else "lateral"
-                        edges.append({
-                            "from": (r, c),
-                            "to": (r + 1, nc),
-                            "type": kind,
-                            "color": "#4fc3f7" if kind == "primary" else "#555555",
-                            "wrap": wraps,
-                        })
-
-        return {
-            "type": "rhomboid",
-            "name": f"Ромбовидная архитектура ({'-'.join(map(str, self.widths))})",
-            "widths": self.widths,
-            "nodes": nodes,
-            "edges": edges,
-            "wrap_horizontal": True,
-        }
-
-
-class Star8Architecture(BaseArchitecture):
-    """
-    Восьмиконечная радиальная звезда Star-8 (4 или 6 входов, глубина 4).
-    Содержит 8 радиальных лучей и мостовые узлы на первом кольце.
-    """
-    RAY_COLORS = RAY_COLORS
-
-    def __init__(
-        self,
-        ray_depth: int = 4,
-        num_inputs: int = 4,
-        q_required: int = 4,
-        total_initial_requests: int = 4,
-        single_use: bool = False
-    ):
-        super().__init__(q_required=q_required, total_initial_requests=total_initial_requests, single_use=single_use)
-        self.ray_depth = ray_depth
-        self.num_inputs = num_inputs
-        self.reset_topology()
-        self._record_snapshot([])
-        self.log_event("SYS", f"Инициализация Star-8 (входов={num_inputs}, глубина={ray_depth}, узлов={len(self.neurons_map)}).")
-
-    @property
-    def input_columns_count(self) -> int:
-        return self.num_inputs
-
-    def reset_topology(self) -> None:
-        self.neurons_map.clear()
-        for c in range(self.num_inputs):
-            self.neurons_map[(0, c)] = Neuron(0, c)
-        for d in range(1, self.ray_depth + 1):
-            for ray in range(8):
-                self.neurons_map[(d, ray)] = Neuron(d, ray)
-        for b_idx in [8, 9, 10, 11]:
-            self.neurons_map[(1, b_idx)] = Neuron(1, b_idx)
-        self.next_input_idx = 0
-
-    def get_candidate_neighbors(self, neuron: Neuron, request: Request) -> List[Tuple[Neuron, str]]:
-        candidates = []
-        r, c = neuron.row, neuron.col
-
-        if r == 0:
-            if self.num_inputs == 6:
-                in_map = {
-                    0: [(1, 6), (1, 7), (1, 5), (1, 8), (1, 11)],
-                    1: [(1, 7), (1, 0), (1, 8), (1, 6)],
-                    2: [(1, 5), (1, 4), (1, 11), (1, 6)],
-                    3: [(1, 0), (1, 1), (1, 9), (1, 2)],
-                    4: [(1, 4), (1, 3), (1, 10), (1, 2)],
-                    5: [(1, 2), (1, 1), (1, 3), (1, 9), (1, 10)]
-                }
-            else:
-                in_map = {
-                    0: [(1, 6), (1, 7), (1, 5), (1, 8), (1, 11)],
-                    1: [(1, 0), (1, 8), (1, 4), (1, 11), (1, 7)],
-                    2: [(1, 0), (1, 9), (1, 4), (1, 10), (1, 1)],
-                    3: [(1, 2), (1, 1), (1, 3), (1, 9), (1, 10)]
-                }
-            targets = in_map.get(c, [(1, c % 8), (1, (c + 1) % 8)])
-            for t_addr in targets:
-                t = self.neurons_map.get(t_addr)
-                if t:
-                    candidates.append((t, f"вход -> {t.address}"))
-            return candidates
-
-        if r == 1 and c >= 8:
-            bridge_targets = {
-                8: [(2, 0), (2, 7), (1, 0), (1, 7)],
-                9: [(2, 0), (2, 1), (1, 0), (1, 1)],
-                10: [(2, 4), (2, 3), (1, 4), (1, 3)],
-                11: [(2, 4), (2, 5), (1, 4), (1, 5)],
-            }
-            for t_addr in bridge_targets.get(c, []):
-                t = self.neurons_map.get(t_addr)
-                if t:
-                    candidates.append((t, f"мост {c} -> {t.address}"))
-            return candidates
-
-        if r == 1 and c < 8:
-            ray = c
-            t_straight = self.neurons_map.get((2, ray))
-            if t_straight:
-                candidates.append((t_straight, "по лучу прямо"))
-            ray_bridges = {0: [8, 9], 1: [9], 3: [10], 4: [10, 11], 5: [11], 7: [8]}
-            for b_idx in ray_bridges.get(ray, []):
-                t_b = self.neurons_map.get((1, b_idx))
-                if t_b:
-                    candidates.append((t_b, f"обходной мост [1, {b_idx}]"))
-            cw_ray, ccw_ray = (ray + 1) % 8, (ray - 1) % 8
-            for nr in [cw_ray, ccw_ray]:
-                t_nr = self.neurons_map.get((2, nr))
-                if t_nr:
-                    candidates.append((t_nr, f"смежный луч {nr}"))
-            return candidates
-
-        if 2 <= r < self.ray_depth:
-            ray = c
-            t_straight = self.neurons_map.get((r + 1, ray))
-            if t_straight:
-                candidates.append((t_straight, f"по лучу прямо -> [{r + 1}, {ray}]"))
-            if r < self.ray_depth - 1:
-                cw_ray, ccw_ray = (ray + 1) % 8, (ray - 1) % 8
-                for s_ray in [cw_ray, ccw_ray]:
-                    t_s = self.neurons_map.get((r, s_ray))
-                    if t_s:
-                        candidates.append((t_s, f"смежный узел [{r}, {s_ray}]"))
-                    t_a = self.neurons_map.get((r + 1, s_ray))
-                    if t_a:
-                        candidates.append((t_a, f"аварийный луч [{r + 1}, {s_ray}]"))
-            return candidates
-
-        return []
-
-    def get_topology_info(self) -> Dict[str, Any]:
-        nodes = []
-        raw_edges = []
-
-        coords: Dict[Tuple[int, int], Tuple[float, float]] = {
-            (4, 7): (0.05, 0.05), (4, 0): (0.50, 0.05), (4, 1): (0.95, 0.05),
-            (3, 7): (0.13, 0.16), (3, 0): (0.50, 0.16), (3, 1): (0.87, 0.16),
-            (2, 7): (0.21, 0.27), (2, 0): (0.50, 0.27), (2, 1): (0.79, 0.27),
-            (1, 7): (0.29, 0.38), (1, 8): (0.40, 0.38), (1, 0): (0.50, 0.38), (1, 9): (0.60, 0.38), (1, 1): (0.71, 0.38),
-            (4, 6): (0.05, 0.50), (3, 6): (0.13, 0.50), (2, 6): (0.21, 0.50), (1, 6): (0.29, 0.50),
-            (1, 2): (0.71, 0.50), (2, 2): (0.79, 0.50), (3, 2): (0.87, 0.50), (4, 2): (0.95, 0.50),
-            (1, 5): (0.29, 0.62), (1, 11): (0.40, 0.62), (1, 4): (0.50, 0.62), (1, 10): (0.60, 0.62), (1, 3): (0.71, 0.62),
-            (2, 5): (0.21, 0.73), (2, 4): (0.50, 0.73), (2, 3): (0.79, 0.73),
-            (3, 5): (0.13, 0.84), (3, 4): (0.50, 0.84), (3, 3): (0.87, 0.84),
-            (4, 5): (0.05, 0.95), (4, 4): (0.50, 0.95), (4, 3): (0.95, 0.95),
-        }
-
-        if self.num_inputs == 6:
-            coords.update({(0, 0): (0.38, 0.45), (0, 1): (0.50, 0.45), (0, 3): (0.62, 0.45),
-                           (0, 2): (0.38, 0.55), (0, 4): (0.50, 0.55), (0, 5): (0.62, 0.55)})
-        else:
-            coords.update({(0, 0): (0.38, 0.50), (0, 1): (0.46, 0.50), (0, 2): (0.54, 0.50), (0, 3): (0.62, 0.50)})
-
-        for addr, n in self.neurons_map.items():
-            r, c = addr
-            is_input = (r == 0)
-            x, y = coords.get(addr, (0.5, 0.5))
-            color = "#ffca28" if is_input else ("#90a4ae" if r == 1 and c >= 8 else self.RAY_COLORS[c % 8])
-            nodes.append({
-                "address": addr,
-                "label": f"[{r}, {c}]",
-                "row": r,
-                "col": c,
-                "x": x,
-                "y": y,
-                "is_input": is_input,
-                "color": color
-            })
-
-        for ray in range(8):
-            color = self.RAY_COLORS[ray]
-            for d in range(1, self.ray_depth):
-                raw_edges.append({"from": (d, ray), "to": (d + 1, ray), "type": "primary", "color": color})
-
-        in_primary = [
-            ((0, 0), (1, 6)), ((0, 0), (1, 7)), ((0, 0), (1, 5)),
-            ((0, 1), (1, 7)), ((0, 1), (1, 0)),
-            ((0, 2), (1, 5)), ((0, 2), (1, 4)),
-            ((0, 3), (1, 0)), ((0, 3), (1, 1)),
-            ((0, 4), (1, 4)), ((0, 4), (1, 3)),
-            ((0, 5), (1, 2)), ((0, 5), (1, 1)), ((0, 5), (1, 3)),
-        ] if self.num_inputs == 6 else [
-            ((0, 0), (1, 6)), ((0, 0), (1, 7)), ((0, 0), (1, 5)),
-            ((0, 1), (1, 0)), ((0, 1), (1, 4)),
-            ((0, 2), (1, 0)), ((0, 2), (1, 4)),
-            ((0, 3), (1, 1)), ((0, 3), (1, 2)), ((0, 3), (1, 3)),
-        ]
-
-        for src, dst in in_primary:
-            c = self.RAY_COLORS[dst[1] % 8] if dst[0] == 1 and dst[1] < 8 else "#78909c"
-            raw_edges.append({"from": src, "to": dst, "type": "primary", "color": c})
-
-        bridge_edges = [
-            ((1, 0), (1, 8)), ((1, 7), (1, 8)), ((1, 8), (2, 0)), ((1, 8), (2, 7)),
-            ((1, 0), (1, 9)), ((1, 1), (1, 9)), ((1, 9), (2, 0)), ((1, 9), (2, 1)),
-            ((1, 4), (1, 10)), ((1, 3), (1, 10)), ((1, 10), (2, 4)), ((1, 10), (2, 3)),
-            ((1, 4), (1, 11)), ((1, 5), (1, 11)), ((1, 11), (2, 4)), ((1, 11), (2, 5)),
-        ]
-        for src, dst in bridge_edges:
-            raw_edges.append({"from": src, "to": dst, "type": "lateral", "color": "#78909c"})
-
-        seen = set()
-        unique_edges = []
-        for e in raw_edges:
-            pair = tuple(sorted([e["from"], e["to"]]))
-            if pair not in seen:
-                seen.add(pair)
-                unique_edges.append(e)
-
-        return {
-            "type": "star8",
-            "name": f"Восьмиконечная звезда (Star-8, {self.num_inputs} вх, глубина {self.ray_depth})",
-            "ray_depth": self.ray_depth,
-            "num_inputs": self.num_inputs,
-            "nodes": nodes,
-            "edges": unique_edges
-        }
-
-
-class HoneycombPipelineArchitecture(BaseArchitecture):
-    """
-    Гексагональная сотовая конвейерная топология (deg=3).
-    Обход сбоев происходит со сдвигом на следующий слой (0°, -60°, +60°).
-    """
-
-    def __init__(
-        self,
-        rows: int = 5,
-        cols: int = 6,
-        q_required: int = 4,
-        total_initial_requests: int = 6,
-        single_use: bool = False
-    ):
-        super().__init__(q_required=q_required, total_initial_requests=total_initial_requests, single_use=single_use)
-        self.rows: int = rows
-        self.cols: int = cols
-        self.neurons: List[List[Neuron]] = []
-        self.reset_topology()
-        self._record_snapshot([])
-        self.log_event("SYS", f"Инициализация соты {rows}x{cols} (deg=3): {total_initial_requests} заявок, q={q_required}.")
-
-    @property
-    def input_columns_count(self) -> int:
-        return self.cols
-
-    def reset_topology(self) -> None:
-        self.neurons = [
-            [Neuron(r, c) for c in range(self.cols)]
-            for r in range(self.rows)
-        ]
-        self.neurons_map = {n.address: n for row in self.neurons for n in row}
-        self.next_input_idx = 0
-
-    def get_candidate_neighbors(self, neuron: Neuron, request: Request) -> List[Tuple[Neuron, str]]:
-        r, c = neuron.row, neuron.col
-        if r >= self.rows - 1:
-            return []
-
-        n_straight = self.neurons[r + 1][c]
-        n_left = self.neurons[r + 1][(c - 1) % self.cols]
-        n_right = self.neurons[r + 1][(c + 1) % self.cols]
-
-        return [
-            (n_straight, "прямо вниз (0°)"),
-            (n_left, "обход влево (-60°)"),
-            (n_right, "обход вправо (+60°)")
-        ]
-
-    def get_topology_info(self) -> Dict[str, Any]:
-        nodes = []
-        for r in range(self.rows):
-            offset_x = 0.25 if (r % 2 == 1) else -0.25
-            for c in range(self.cols):
-                norm_x = (c + 0.5 + offset_x) / self.cols
-                nodes.append({
-                    "address": (r, c),
-                    "label": f"[{r}, {c}]",
-                    "row": r,
-                    "col": c,
-                    "x": max(0.04, min(0.96, norm_x)),
-                    "y": (r + 0.5) / self.rows,
-                    "is_input": (r == 0),
-                    "color": "#ffca28" if r == 0 else "#00bcd4"
-                })
-
-        edges = []
-        for r in range(self.rows - 1):
-            for c in range(self.cols):
-                edges.append({"from": (r, c), "to": (r + 1, c), "type": "primary", "color": "#00bcd4"})
-                edges.append({"from": (r, c), "to": (r + 1, (c - 1) % self.cols), "type": "lateral", "color": "#546e7a"})
-                edges.append({"from": (r, c), "to": (r + 1, (c + 1) % self.cols), "type": "lateral", "color": "#546e7a"})
-
-        return {
-            "type": "honeycomb",
-            "name": f"Гексагональная сота {self.rows}x{self.cols} (deg=3)",
-            "rows": self.rows,
-            "cols": self.cols,
-            "nodes": nodes,
-            "edges": edges
-        }
-
-
-class SymmetricStar8Architecture(BaseArchitecture):
-    """
-    Симметричная 8-лучевая радиальная звезда с кольцом хорд C8 (deg=3).
-    Строгая вращательная симметрия 8-го порядка.
-    """
-    RAY_COLORS = RAY_COLORS
-
-    def __init__(
-        self,
-        ray_depth: int = 4,
-        num_inputs: int = 6,
-        q_required: int = 4,
-        total_initial_requests: int = 6,
-        single_use: bool = False
-    ):
-        super().__init__(q_required=q_required, total_initial_requests=total_initial_requests, single_use=single_use)
-        self.ray_depth = ray_depth
-        self.num_inputs = num_inputs
-        self.reset_topology()
-        self._record_snapshot([])
-        self.log_event("SYS", f"Инициализация Sym-Star8 (deg=3, входов={num_inputs}, лучей=8, глубина={ray_depth}).")
-
-    @property
-    def input_columns_count(self) -> int:
-        return self.num_inputs
-
-    def reset_topology(self) -> None:
-        self.neurons_map.clear()
-        for c in range(self.num_inputs):
-            self.neurons_map[(0, c)] = Neuron(0, c)
-        for d in range(1, self.ray_depth + 1):
-            for ray in range(8):
-                self.neurons_map[(d, ray)] = Neuron(d, ray)
-        self.next_input_idx = 0
-
-    def get_candidate_neighbors(self, neuron: Neuron, request: Request) -> List[Tuple[Neuron, str]]:
-        r, c = neuron.row, neuron.col
-
-        if r == 0:
-            target_ray = int(round(c * 8.0 / self.num_inputs)) % 8
-            n_target = self.neurons_map.get((1, target_ray))
-            n_cw = self.neurons_map.get((1, (target_ray + 1) % 8))
-            n_ccw = self.neurons_map.get((1, (target_ray - 1) % 8))
-
-            cands = []
-            if n_target:
-                cands.append((n_target, f"домашний луч {target_ray}"))
-            if n_cw:
-                cands.append((n_cw, f"смежный луч {(target_ray + 1) % 8}"))
-            if n_ccw:
-                cands.append((n_ccw, f"смежный луч {(target_ray - 1) % 8}"))
-            return cands
-
-        if r >= self.ray_depth:
-            return []
-
-        n_straight = self.neurons_map.get((r + 1, c))
-        n_cw = self.neurons_map.get((r, (c + 1) % 8))
-        n_ccw = self.neurons_map.get((r, (c - 1) % 8))
-
-        cands = []
-        if n_straight:
-            cands.append((n_straight, "по лучу прямо"))
-        if n_cw:
-            cands.append((n_cw, f"обход по кольцу -> луч {(c + 1) % 8}"))
-        if n_ccw:
-            cands.append((n_ccw, f"обход по кольцу -> луч {(c - 1) % 8}"))
-        return cands
-
-    def get_topology_info(self) -> Dict[str, Any]:
-        nodes = []
-        raw_edges = []
-        cx, cy = 0.5, 0.5
-
-        r_inputs = 0.09
-        for c in range(self.num_inputs):
-            angle = -math.pi / 2 + c * (2 * math.pi / self.num_inputs)
-            nodes.append({
-                "address": (0, c),
-                "label": f"[0, {c}]",
-                "row": 0,
-                "col": c,
-                "x": cx + r_inputs * math.cos(angle),
-                "y": cy + r_inputs * math.sin(angle),
-                "is_input": True,
-                "color": "#ffca28"
-            })
-
-        radii = [0.18, 0.28, 0.38, 0.46]
-        for d in range(1, self.ray_depth + 1):
-            rad = radii[d - 1] if d - 1 < len(radii) else (0.15 + d * 0.08)
-            for ray in range(8):
-                angle = -math.pi / 2 + ray * (2 * math.pi / 8)
-                color = self.RAY_COLORS[ray % 8]
-                nodes.append({
-                    "address": (d, ray),
-                    "label": f"[{d}, {ray}]",
-                    "row": d,
-                    "col": ray,
-                    "x": cx + rad * math.cos(angle),
-                    "y": cy + rad * math.sin(angle),
-                    "is_input": False,
-                    "color": color
-                })
-
-        for ray in range(8):
-            color = self.RAY_COLORS[ray]
-            for d in range(1, self.ray_depth):
-                raw_edges.append({"from": (d, ray), "to": (d + 1, ray), "type": "primary", "color": color})
-
-        for d in range(1, self.ray_depth):
-            for ray in range(8):
-                raw_edges.append({"from": (d, ray), "to": (d, (ray + 1) % 8), "type": "lateral", "color": "#455a64"})
-
-        for c in range(self.num_inputs):
-            target_ray = int(round(c * 8.0 / self.num_inputs)) % 8
-            for ray in [target_ray, (target_ray + 1) % 8, (target_ray - 1) % 8]:
-                raw_edges.append({"from": (0, c), "to": (1, ray), "type": "primary", "color": "#78909c"})
-
-        seen = set()
-        unique_edges = []
-        for e in raw_edges:
-            pair = tuple(sorted([e["from"], e["to"]]))
-            if pair not in seen:
-                seen.add(pair)
-                unique_edges.append(e)
-
-        return {
-            "type": "sym_star8",
-            "name": f"Симметричная звезда C8 (Sym-Star8, deg=3, входов {self.num_inputs})",
-            "ray_depth": self.ray_depth,
-            "num_inputs": self.num_inputs,
-            "nodes": nodes,
-            "edges": unique_edges
-        }
-
-
-class Funnel8Architecture(BaseArchitecture):
-    """
-    Расширенная воронка 6->8 (W=[6, 8, 8, 8, 8], всего 38 узлов, deg=3).
-    Слой 0: 6 входных каналов.
-    Слои 1..4: по 8 узлов (каналы 3 и 7 — постоянный пространственный резерв).
-    Выдерживает 100% одиночных сбоев на любом слое при одновременной подаче 6 заявок.
-    """
-    WIDTHS = [6, 8, 8, 8, 8]
-    IN_MAP = {0: 0, 1: 1, 2: 2, 3: 4, 4: 5, 5: 6}
-
-    def __init__(
-        self,
-        q_required: int = 4,
-        total_initial_requests: int = 6,
-        single_use: bool = False
-    ):
-        super().__init__(q_required=q_required, total_initial_requests=total_initial_requests, single_use=single_use)
-        self.rows = len(self.WIDTHS)
-        self.neurons: List[List[Neuron]] = []
-        self.reset_topology()
-        self._record_snapshot([])
-        self.log_event("SYS", f"Инициализация Funnel-8 (W={self.WIDTHS}): 6 входов, 2 буфера на слой, q={q_required}.")
-
-    @property
-    def input_columns_count(self) -> int:
-        return 6
-
-    def reset_topology(self) -> None:
-        self.neurons = [
-            [Neuron(r, c) for c in range(w)]
-            for r, w in enumerate(self.WIDTHS)
-        ]
-        self.neurons_map = {n.address: n for row in self.neurons for n in row}
-        self.next_input_idx = 0
-
-    def get_candidate_neighbors(self, neuron: Neuron, request: Request) -> List[Tuple[Neuron, str]]:
-        r, c = neuron.row, neuron.col
-        if r >= self.rows - 1:
-            return []
-
-        if r == 0:
-            home = self.IN_MAP.get(c, c)
-            return [
-                (self.neurons[1][home], "основной канал"),
-                (self.neurons[1][(home - 1) % 8], "буферный маневр влево"),
-                (self.neurons[1][(home + 1) % 8], "буферный маневр вправо")
-            ]
-
-        orig_home = self.IN_MAP.get(request.origin_col, request.origin_col)
-        if c == orig_home:
-            return [
-                (self.neurons[r + 1][c], "по каналу прямо"),
-                (self.neurons[r + 1][(c - 1) % 8], "обход влево"),
-                (self.neurons[r + 1][(c + 1) % 8], "обход вправо")
-            ]
-
-        dist_left = (c - orig_home) % 8
-        dist_right = (orig_home - c) % 8
-        if dist_left < dist_right:
-            return [
-                (self.neurons[r + 1][(c - 1) % 8], "возврат к каналу (влево)"),
-                (self.neurons[r + 1][c], "смещение прямо"),
-                (self.neurons[r + 1][(c + 1) % 8], "маневр вправо")
-            ]
-        else:
-            return [
-                (self.neurons[r + 1][(c + 1) % 8], "возврат к каналу (вправо)"),
-                (self.neurons[r + 1][c], "смещение прямо"),
-                (self.neurons[r + 1][(c - 1) % 8], "маневр влево")
-            ]
-
-    def get_topology_info(self) -> Dict[str, Any]:
-        nodes, edges = [], []
-        max_w = 8
-        for r, w in enumerate(self.WIDTHS):
-            for c in range(w):
-                norm_x = (c + 0.5) / w
-                x = 0.5 + (norm_x - 0.5) * (w / max_w)
-                is_in = (r == 0)
-                is_buf = (c in (3, 7) and r > 0)
-                color = "#ffca28" if is_in else ("#26a69a" if is_buf else "#00bcd4")
-                nodes.append({
-                    "address": (r, c),
-                    "label": f"[{r}, {c}]",
-                    "row": r,
-                    "col": c,
-                    "x": x,
-                    "y": (r + 0.5) / self.rows,
-                    "is_input": is_in,
-                    "color": color
-                })
-
-        for c in range(6):
-            home = self.IN_MAP[c]
-            for hc in [home, (home - 1) % 8, (home + 1) % 8]:
-                edges.append({
-                    "from": (0, c), "to": (1, hc),
-                    "type": "primary" if hc == home else "lateral",
-                    "color": "#00bcd4" if hc == home else "#546e7a"
-                })
-
-        for r in range(1, self.rows - 1):
-            for c in range(8):
-                edges.append({"from": (r, c), "to": (r + 1, c), "type": "primary", "color": "#00bcd4"})
-                edges.append({"from": (r, c), "to": (r + 1, (c - 1) % 8), "type": "lateral", "color": "#546e7a"})
-                edges.append({"from": (r, c), "to": (r + 1, (c + 1) % 8), "type": "lateral", "color": "#546e7a"})
-
-        return {
-            "type": "funnel8",
-            "name": "Расширенная воронка 6->8 (W=[6,8,8,8,8], deg=3)",
-            "widths": self.WIDTHS,
-            "nodes": nodes,
-            "edges": edges
-        }
-
-
-class ChordalFunnel8Architecture(BaseArchitecture):
-    """
-    Хордовая расширенная воронка 6->8 (W=[6, 8, 8, 8, 8], deg=3, диаметральная хорда +4).
-    Сочетает пространственный резерв W=8 и хордовый перескок на противоположный сектор (+4).
-    Выдерживает 78.6% парных сбоев на слое 1 при одновременной подаче 6 заявок.
-    """
-    WIDTHS = [6, 8, 8, 8, 8]
-    IN_MAP = {0: 0, 1: 1, 2: 2, 3: 4, 4: 5, 5: 6}
-
-    def __init__(
-        self,
-        q_required: int = 4,
-        total_initial_requests: int = 6,
-        single_use: bool = False
-    ):
-        super().__init__(q_required=q_required, total_initial_requests=total_initial_requests, single_use=single_use)
-        self.rows = len(self.WIDTHS)
-        self.neurons: List[List[Neuron]] = []
-        self.reset_topology()
-        self._record_snapshot([])
-        self.log_event("SYS", f"Инициализация Chordal-Funnel-8 (W={self.WIDTHS}, хорда +4): 6 входов, q={q_required}.")
-
-    @property
-    def input_columns_count(self) -> int:
-        return 6
-
-    def reset_topology(self) -> None:
-        self.neurons = [
-            [Neuron(r, c) for c in range(w)]
-            for r, w in enumerate(self.WIDTHS)
-        ]
-        self.neurons_map = {n.address: n for row in self.neurons for n in row}
-        self.next_input_idx = 0
-
-    def get_candidate_neighbors(self, neuron: Neuron, request: Request) -> List[Tuple[Neuron, str]]:
-        r, c = neuron.row, neuron.col
-        if r >= self.rows - 1:
-            return []
-
-        if r == 0:
-            home = self.IN_MAP.get(c, c)
-            return [
-                (self.neurons[1][home], "основной канал"),
-                (self.neurons[1][(home + 1) % 8], "сдвиг +1"),
-                (self.neurons[1][(home + 4) % 8], "хордовый прыжок (диаметр +4)")
-            ]
-
-        return [
-            (self.neurons[r + 1][c], "по каналу прямо"),
-            (self.neurons[r + 1][(c + 1) % 8], "сдвиг +1"),
-            (self.neurons[r + 1][(c + 4) % 8], "хордовый прыжок (диаметр +4)")
-        ]
-
-    def get_topology_info(self) -> Dict[str, Any]:
-        nodes, edges = [], []
-        max_w = 8
-        for r, w in enumerate(self.WIDTHS):
-            for c in range(w):
-                norm_x = (c + 0.5) / w
-                x = 0.5 + (norm_x - 0.5) * (w / max_w)
-                is_in = (r == 0)
-                is_buf = (c in (3, 7) and r > 0)
-                color = "#ffca28" if is_in else ("#26a69a" if is_buf else "#ab47bc")
-                nodes.append({
-                    "address": (r, c),
-                    "label": f"[{r}, {c}]",
-                    "row": r,
-                    "col": c,
-                    "x": x,
-                    "y": (r + 0.5) / self.rows,
-                    "is_input": is_in,
-                    "color": color
-                })
-
-        for c in range(6):
-            home = self.IN_MAP[c]
-            for hc in [home, (home + 1) % 8, (home + 4) % 8]:
-                edges.append({
-                    "from": (0, c), "to": (1, hc),
-                    "type": "primary" if hc == home else "lateral",
-                    "color": "#00bcd4" if hc == home else "#ab47bc"
-                })
-
-        for r in range(1, self.rows - 1):
-            for c in range(8):
-                edges.append({"from": (r, c), "to": (r + 1, c), "type": "primary", "color": "#00bcd4"})
-                edges.append({"from": (r, c), "to": (r + 1, (c + 1) % 8), "type": "lateral", "color": "#546e7a"})
-                edges.append({"from": (r, c), "to": (r + 1, (c + 4) % 8), "type": "lateral", "color": "#ab47bc"})
-
-        return {
-            "type": "chordal_funnel8",
-            "name": "Хордовая воронка 6->8 (W=[6,8,8,8,8], deg=3, хорда +4)",
-            "widths": self.WIDTHS,
-            "nodes": nodes,
-            "edges": edges
-        }
-
-
-class SimulationEngine(ToroidalGridArchitecture):
-    """Алиас для обратной совместимости."""
-    pass
-
-
 def __getattr__(name: str) -> Any:
-    """Лениво предоставить старый импорт ``models.SimulationController``.
-
-    Раньше модуль импортировал controller.py безусловно внизу файла. При
-    прямом импорте ``controller`` это создавало циклический импорт и ломало
-    headless-скрипты. Ленивый алиас сохраняет обратную совместимость и
-    устраняет цикл.
-    """
+    """Сохранить старые импорты контроллера и топологий без циклических зависимостей."""
+    if name in {"ToroidalGridArchitecture", "Matrix16Architecture", "PyramidalArchitecture",
+                "RhomboidArchitecture", "ShapedArchitecture", "SimulationEngine", "shaped_widths"}:
+        import topologies
+        return getattr(topologies, name)
     if name == "SimulationController":
         from controller import SimulationController
         return SimulationController
