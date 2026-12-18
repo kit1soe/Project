@@ -101,14 +101,17 @@ class Request:
 
         self.status: RequestStatus = RequestStatus.IN_PROGRESS
         self.path: List[Tuple[int, int]] = []
+        self.transit_path: List[Tuple[int, int]] = []
         self.output_neuron: Optional[Tuple[int, int]] = None
         self.color: str = self.PALETTE[(request_id - 1) % len(self.PALETTE)]
         self.completed_at_tick: Optional[int] = None
         self.rejection_reason: Optional[str] = None
 
-    def attach_to_neuron(self, row: int, col: int) -> None:
+    def attach_to_neuron(self, row: int, col: int, *, transit: bool = False) -> None:
         self.path.append((row, col))
-        if self.q_remaining > 0:
+        if transit:
+            self.transit_path.append((row, col))
+        elif self.q_remaining > 0:
             self.q_remaining -= 1
 
     def mark_completed(self, tick: int) -> None:
@@ -128,18 +131,21 @@ class Request:
         return self.q_remaining == 0
 
     def get_path_string(self) -> str:
-        return " -> ".join([f"[{r},{c}]" for r, c in self.path])
+        transit = set(self.transit_path)
+        return " -> ".join(f"[{row},{col}]" + (" (транзит)" if (row, col) in transit else "")
+                           for row, col in self.path)
 
     def __repr__(self) -> str:
         return f"<Request #{self.id} q={self.q_required} rem={self.q_remaining} status={self.status.value}>"
 
 
 class Neuron:
-    def __init__(self, row: int, col: int, *, is_output: bool = False):
+    def __init__(self, row: int, col: int, *, is_output: bool = False, protect_output: bool = True):
         self.row: int = row
         self.col: int = col
         self.address: Tuple[int, int] = (row, col)
         self.is_output = is_output
+        self.output_protected = is_output and protect_output
         self.is_operational: bool = True
         self.pending_fault: bool = False
         # На входном нейроне выключается только источник заявок. Сам нейрон
@@ -148,6 +154,7 @@ class Neuron:
         self.state: NeuronState = NeuronState.FREE
         self.remaining_time: int = 0
         self.current_request: Optional[Request] = None
+        self.transit_request: Optional[Request] = None
         self.q_stage: int = 0
         self.processed_requests_count: int = 0
         self.unprocessed_requests_count: int = 0
@@ -160,10 +167,28 @@ class Neuron:
             return False
         if single_use and self.has_computed:
             return False
-        return self.state == NeuronState.FREE
+        return self.state == NeuronState.FREE or (
+            self.transit_request is not None and self.current_request is None and not self.is_output
+        )
 
-    def accept_request(self, request: Request, stage: int = 1) -> bool:
-        if not self.can_accept():
+    def can_transmit(self) -> bool:
+        return (self.is_operational and not self.pending_fault and self.transit_request is None
+                and self.state in (NeuronState.FREE, NeuronState.BUSY)
+                and not (self.is_output and self.current_request is not None))
+
+    def active_request_ids(self) -> str:
+        return ", ".join(f"#{request.id}" for request in (self.current_request, self.transit_request) if request)
+
+    def accept_transit(self, request: Request) -> bool:
+        if not self.can_transmit():
+            return False
+        self.state = NeuronState.BUSY
+        self.transit_request = request
+        request.attach_to_neuron(self.row, self.col, transit=True)
+        return True
+
+    def accept_request(self, request: Request, stage: int = 1, *, single_use: bool = False) -> bool:
+        if not self.can_accept(single_use):
             return False
         self.state = NeuronState.BUSY
         self.current_request = request
@@ -176,29 +201,33 @@ class Neuron:
 
     def finalize_computation(self, single_use: bool = False) -> Optional[Request]:
         req = self.current_request
-        self.current_request = None
         self.has_computed = True
         self.processed_requests_count += 1
-        if self.pending_fault:
-            self.is_operational = False
-            self.state = NeuronState.FAULTY
-            self.pending_fault = False
-        elif self.state != NeuronState.FAULTY:
-            self.state = NeuronState.EXHAUSTED if single_use else NeuronState.FREE
-        self.remaining_time = 0
-        self.q_stage = 0
+        self._release_computation(single_use)
         return req
 
     def release_aborted(self) -> None:
+        self._release_computation(False)
+
+    def _release_computation(self, single_use: bool) -> None:
         self.current_request = None
+        self.remaining_time = 0
+        self.q_stage = 0
+        self._update_after_release(single_use)
+
+    def release_transit(self, single_use: bool) -> None:
+        self.transit_request = None
+        self._update_after_release(single_use)
+
+    def _update_after_release(self, single_use: bool) -> None:
+        if self.current_request is not None or self.transit_request is not None:
+            return
         if self.pending_fault:
             self.is_operational = False
             self.state = NeuronState.FAULTY
             self.pending_fault = False
         elif self.state != NeuronState.FAULTY:
-            self.state = NeuronState.FREE
-        self.remaining_time = 0
-        self.q_stage = 0
+            self.state = NeuronState.EXHAUSTED if single_use and self.has_computed else NeuronState.FREE
 
     def record_unprocessed(self) -> None:
         self.unprocessed_requests_count += 1
@@ -211,7 +240,7 @@ class Neuron:
         Сбой вступит в силу ТОЛЬКО ПОСЛЕ того, как заявка завершит обслуживание
         или покинет систему по причине отказа.
         """
-        if self.is_output:
+        if self.output_protected:
             return False, "protected"
         if self.row == 0:
             self.input_stream_enabled = not self.input_stream_enabled
@@ -225,7 +254,7 @@ class Neuron:
             self.remaining_time = 0
             self.current_request = None
             return False, "restored"
-        elif self.state == NeuronState.BUSY and self.current_request is not None:
+        elif self.state == NeuronState.BUSY:
             self.pending_fault = not self.pending_fault
             return self.pending_fault, ("pending" if self.pending_fault else "cancelled_pending")
         else:
@@ -237,6 +266,7 @@ class Neuron:
             return True, "immediate"
 
     def get_display_info(self) -> Dict[str, Any]:
+        transit = self.transit_request
         return {
             "address": self.address,
             "row": self.row,
@@ -246,10 +276,14 @@ class Neuron:
             "pending_fault": getattr(self, "pending_fault", False),
             "is_input": self.row == 0,
             "is_output": self.is_output,
+            "output_protected": self.output_protected,
             "input_stream_enabled": self.input_stream_enabled,
             "remaining_time": self.remaining_time,
             "ticks_left": self.remaining_time,
             "request_id": self.current_request.id if self.current_request else None,
+            "transit_request_id": transit.id if transit else None,
+            "transit_color": transit.color if transit else None,
+            "transit_remaining_time": transit.remaining_service_time if transit else None,
             "q_required": self.current_request.q_required if self.current_request else None,
             "service_time": self.current_request.service_time if self.current_request else None,
             "request_color": self.current_request.color if self.current_request else None,
@@ -260,6 +294,42 @@ class Neuron:
             "trail_request_id": self.trail_request_id,
             "has_computed": self.has_computed,
         }
+
+
+@dataclass
+class TickFaults:
+    """Независимые отказы до ввода заявок. Состояние входит в историю тактов."""
+
+    probability: float
+    seed: int
+    sample_size: Optional[int] = None  # None означает все доступные узлы.
+    due: Dict[int, List[Tuple[int, int]]] = field(default_factory=dict)
+    triggered: List[Tuple[int, int, int]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.probability <= 1:
+            raise ValueError("Вероятность отказа должна быть от 0 до 1")
+        if self.sample_size is not None and self.sample_size < 1:
+            raise ValueError("Размер выборки должен быть положительным")
+
+    def schedule(self, address: Tuple[int, int], after: int) -> None:
+        if self.sample_size is not None or not self.probability:
+            return
+        # P(нет отказа за k тактов) = (1-p)**k. Первый успех после
+        # восстановления имеет то же распределение, что и при старте.
+        delay = 1
+        if self.probability < 1:
+            u = random.Random(f"{self.seed}:fault:{address}:{after}").random()
+            delay += math.floor(math.log1p(-u) / math.log1p(-self.probability))
+        self.due.setdefault(after + delay, []).append(address)
+
+    def restore_node(self, address: Tuple[int, int], tick: int) -> None:
+        for when, addresses in list(self.due.items()):
+            if address in addresses:
+                addresses.remove(address)
+                if not addresses:
+                    del self.due[when]
+        self.schedule(address, tick)
 
 
 @dataclass
@@ -274,6 +344,7 @@ class SimulationSnapshot:
     new_logs: List[Dict[str, str]]
     next_input_idx: int
     scheduled_faults: Dict[int, List[Tuple[int, int]]] = field(default_factory=dict)
+    tick_faults: Optional[TickFaults] = None
     arrival_mode: str = ArrivalMode.DETERMINISTIC.value
     arrival_rate: float = 0.5
     arrival_seed: Optional[int] = None
@@ -319,6 +390,7 @@ class BaseArchitecture(abc.ABC):
         self.arrival_seed: Optional[int] = None
         self.poisson_schedule: Dict[int, int] = {}
         self.record_history: bool = True
+        self.compact = False
 
         self.current_tick: int = 0
         self.total_generated: int = 0
@@ -338,6 +410,7 @@ class BaseArchitecture(abc.ABC):
         self.history: List[SimulationSnapshot] = []
         self.current_history_index: int = 0
         self.scheduled_faults: Dict[int, List[Tuple[int, int]]] = {}
+        self.tick_faults: Optional[TickFaults] = None
 
         self.neurons_map: Dict[Tuple[int, int], Neuron] = {}
 
@@ -349,8 +422,9 @@ class BaseArchitecture(abc.ABC):
         self.truncate_future()
         self.return_to_origin = mode
         mode_str = "приоритет возврата в исходный столбец" if mode else "движение вниз по новому столбцу"
+        log_start = len(self.logs)
         self.log_event("SYS", f"Режим маршрутизации: {mode_str}.")
-        self._update_current_snapshot([self.logs[-1]])
+        self._update_current_snapshot(self.logs[log_start:])
 
     def set_generation_ticks(self, ticks: Optional[List[int]]) -> None:
         """Установка детерминированного расписания заявок.
@@ -492,7 +566,8 @@ class BaseArchitecture(abc.ABC):
         if self.random_q_enabled:
             self.random_q_seed = seed if seed is not None else random.SystemRandom().randrange(2**63)
             rng = random.Random(self.random_q_seed)
-            self.random_q_values = [rng.randint(lower, upper) for _ in range(self.total_initial_requests)]
+            self.random_q_values = ([] if self.compact and getattr(self, "formulas", None)
+                                    else [rng.randint(lower, upper) for _ in range(self.total_initial_requests)])
             self.log_event("SYS", "Для каждой заявки выбирается своя разрядность.")
         else:
             self.random_q_seed = None
@@ -593,6 +668,8 @@ class BaseArchitecture(abc.ABC):
         return Request(index + 1, required_q, entry.address if entry else None, tick)
 
     def log_event(self, event_type: str, message: str) -> None:
+        if self.compact and event_type not in {"FAULT", "INPUT_DISABLED"}:
+            return
         self.logs.append({
             "tick": self.current_tick,
             "type": event_type,
@@ -628,6 +705,7 @@ class BaseArchitecture(abc.ABC):
             new_logs=list(new_logs),
             next_input_idx=self.next_input_idx,
             scheduled_faults=copy.deepcopy(self.scheduled_faults),
+            tick_faults=copy.deepcopy(self.tick_faults),
             arrival_mode=self.arrival_mode,
             arrival_rate=self.arrival_rate,
             arrival_seed=self.arrival_seed,
@@ -652,6 +730,7 @@ class BaseArchitecture(abc.ABC):
         self.rejected_count = s.rejected_count
         self.next_input_idx = s.next_input_idx
         self.scheduled_faults = copy.deepcopy(getattr(s, "scheduled_faults", {}))
+        self.tick_faults = copy.deepcopy(s.tick_faults)
         self.all_requests = copy.deepcopy(s.requests)
         self.arrival_mode = getattr(s, "arrival_mode", self.arrival_mode)
         self.arrival_rate = getattr(s, "arrival_rate", self.arrival_rate)
@@ -671,6 +750,7 @@ class BaseArchitecture(abc.ABC):
         if s.return_to_origin is not None:
             self.return_to_origin = s.return_to_origin
 
+        requests_by_id = {request.id: request for request in self.all_requests}
         is_dict = isinstance(s.neurons_state, dict)
         for n in self.all_neurons():
             if is_dict:
@@ -693,16 +773,18 @@ class BaseArchitecture(abc.ABC):
                 n.trail_color = info.get("trail_color")
                 n.trail_request_id = info.get("trail_request_id")
                 n.has_computed = info.get("has_computed", False)
-                req_id = info.get("request_id")
-                n.current_request = next((rq for rq in self.all_requests if rq.id == req_id), None) if req_id else None
+                n.current_request = requests_by_id.get(info.get("request_id"))
+                n.transit_request = requests_by_id.get(info.get("transit_request_id"))
 
     def toggle_neuron_fault(self, row: int, col: int) -> bool:
         neuron = self.get_neuron((row, col))
-        if neuron is None or neuron.is_output:
+        if neuron is None or neuron.output_protected:
             return False
         self.truncate_future()
         log_start = len(self.logs)
         is_fault_active, status = neuron.toggle_fault()
+        if self.tick_faults and status in ("restored", "cancelled_pending"):
+            self.tick_faults.restore_node(neuron.address, self.current_tick)
 
         if status == "input_disabled":
             self.log_event("INPUT_DISABLED", f"У входного нейрона {neuron.address} отключён входной поток.")
@@ -711,10 +793,9 @@ class BaseArchitecture(abc.ABC):
         elif status == "restored":
             self.log_event("SYS", f"Нейрон {neuron.address} восстановлен и снова исправен.")
         elif status == "pending":
-            req_id = neuron.current_request.id if neuron.current_request else "?"
             self.log_event(
                 "FAULT",
-                f"Неисправность узла {neuron.address} отложена: нейрон обрабатывает заявку #{req_id}. "
+                f"Неисправность узла {neuron.address} отложена: в работе {neuron.active_request_ids()}. "
                 "Неисправность вступит в силу после освобождения узла."
             )
         elif status == "cancelled_pending":
@@ -752,12 +833,46 @@ class BaseArchitecture(abc.ABC):
         } if exclude_scheduled else set()
         return [
             neuron for neuron in self.all_neurons()
-            if neuron.row != 0 and not neuron.is_output and neuron.is_operational and not neuron.pending_fault
+            if neuron.row != 0 and not neuron.output_protected and neuron.is_operational and not neuron.pending_fault
             and neuron.address not in scheduled
         ]
 
     def fault_candidate_count(self, *, exclude_scheduled: bool = False) -> int:
         return len(self._fault_candidates(exclude_scheduled=exclude_scheduled))
+
+    def set_tick_faults(self, probability: Optional[float], *, seed: int = 0,
+                        sample_size: Optional[int] = None) -> None:
+        """None выключает процесс. Новые правила действуют со следующего такта."""
+        process = None if probability is None else TickFaults(probability, seed, sample_size)
+        if process and sample_size is None:
+            for neuron in self._fault_candidates():
+                process.schedule(neuron.address, self.current_tick)
+        self.truncate_future()
+        self.tick_faults = process
+        log_start = len(self.logs)
+        self.log_event("SYS", "Потактовые отказы выключены." if process is None else
+                       f"Отказы на каждом такте: p={probability:g}, узлов {sample_size or 'все'}, seed={seed}.")
+        self._update_current_snapshot(self.logs[log_start:])
+
+    def _apply_tick_faults(self) -> None:
+        process = self.tick_faults
+        if process is None or process.probability == 0:
+            return
+        if process.sample_size is None:
+            addresses = process.due.pop(self.current_tick, ())
+        else:
+            rng = random.Random(f"{process.seed}:sample:{self.current_tick}")
+            pool = self._fault_candidates()
+            sample = rng.sample(pool, min(len(pool), process.sample_size))
+            addresses = [n.address for n in sample if rng.random() < process.probability]
+        for address in addresses:
+            neuron = self.neurons_map[address]
+            if not neuron.is_operational or neuron.pending_fault:
+                continue
+            _, status = neuron.toggle_fault()
+            process.triggered.append((self.current_tick, *address))
+            result = "отложен до освобождения" if status == "pending" else "активирован"
+            self.log_event("FAULT", f"Потактовый отказ нейрона {address} {result}.")
 
     def _select_fault_targets(
         self, count: int, probability: float, rng: random.Random, *, exclude_scheduled: bool = False,
@@ -813,7 +928,7 @@ class BaseArchitecture(abc.ABC):
         addresses = self.scheduled_faults.pop(tick, [])
         for address in addresses:
             neuron = self.get_neuron(address)
-            if neuron is not None and (neuron.row == 0 or neuron.is_output):
+            if neuron is not None and (neuron.row == 0 or neuron.output_protected):
                 self.log_event("SYS", f"Плановая неисправность {address} пропущена: нейрон защищён.")
                 continue
             if neuron is None or not neuron.is_operational or neuron.pending_fault:
@@ -821,10 +936,9 @@ class BaseArchitecture(abc.ABC):
                 continue
             active, status = neuron.toggle_fault()
             if status == "pending":
-                req_id = neuron.current_request.id if neuron.current_request else "?"
                 self.log_event(
                     "FAULT",
-                    f"Плановый случайный отказ {address} отложен до завершения заявки #{req_id}.",
+                    f"Плановый случайный отказ {address} отложен до освобождения узла ({neuron.active_request_ids()}).",
                 )
             elif active:
                 self.log_event("FAULT", f"Плановая неисправность: нейрон {address} переведен в неисправное состояние.")
@@ -839,6 +953,7 @@ class BaseArchitecture(abc.ABC):
         # Apply scheduled failures before routing.  Busy neurons receive a
         # deferred fault and therefore finish their current request normally.
         self._apply_scheduled_faults(self.current_tick)
+        self._apply_tick_faults()
 
         # 1. Ввод новых заявок
         new_injected = self.inject_initial_requests(self.current_tick)
@@ -874,25 +989,22 @@ class BaseArchitecture(abc.ABC):
                 continue
 
             candidates = self.get_candidate_neighbors(last_neuron, req)
-            routed = False
-            for target_neuron, direction in candidates:
-                if target_neuron.can_accept(self.single_use):
-                    stage = req.q_required - req.q_remaining + 1 if req.q_remaining else 0
-                    target_neuron.accept_request(req, stage)
-                    routed = True
-                    self.log_event(
-                        "ROUTE",
-                        f"Заявка #{req.id}: {last_neuron.address} -> {target_neuron.address} ({direction}). Осталось занять: {req.q_remaining}."
-                    )
-                    if not self._needs_route_step(req):
-                        self._on_route_built(req, target_neuron)
-                    break
-
-            if not routed:
+            step = self._try_route(req, candidates)
+            if step is None:
                 if self._can_wait_for_route(req, candidates):
                     req.waiting_ticks += 1
                 else:
                     self._reject_at_neuron(req, last_neuron)
+                continue
+            target, direction = step
+            transit = target.transit_request is req
+            self.log_event(
+                "TRANSIT" if transit else "ROUTE",
+                f"Заявка #{req.id}: {last_neuron.address} -> {target.address} ({direction}). "
+                f"Осталось занять: {req.q_remaining}."
+            )
+            if not self._needs_route_step(req):
+                self._on_route_built(req, target)
 
         # 3. Такт поступления и ожидание свободного узла входят в срок жизни.
         for req in self.all_requests:
@@ -902,10 +1014,19 @@ class BaseArchitecture(abc.ABC):
         new_logs = self.logs[cycle_logs_start:]
         self._record_snapshot(new_logs)
 
+    def _try_route(self, request: Request, candidates: List[Tuple[Neuron, str]]) -> Optional[Tuple[Neuron, str]]:
+        stage = request.q_required - request.q_remaining + 1 if request.q_remaining else 0
+        for target, direction in candidates:
+            if target.accept_request(request, stage, single_use=self.single_use):
+                return target, direction
+        return None
+
     def _needs_route_step(self, request: Request) -> bool:
         return request.q_remaining > 0
 
     def _on_route_built(self, request: Request, last_neuron: Neuron) -> None:
+        if self.compact:
+            return
         self.log_event("BUILT", f"Заявка #{request.id}: цепочка ОИН построена. {request.get_path_string()}")
 
     def _can_wait_for_route(self, request: Request, candidates: List[Tuple[Neuron, str]]) -> bool:
@@ -916,21 +1037,15 @@ class BaseArchitecture(abc.ABC):
         request.mark_rejected(self.current_tick, reason)
         self.rejected_count += 1
         self.log_event("REJECT", f"Заявка #{request.id} отклонена в {neuron.address}. {reason}.")
-        for address in request.path:
-            node = self.get_neuron(address)
-            if node is not None and node.current_request is request:
-                node.record_unprocessed()
-                was_pending = node.pending_fault
-                node.release_aborted()
-                if was_pending:
-                    self.log_event("FAULT", f"Нейрон {address} переведен в неисправное состояние после отказа заявки #{request.id}.")
+        self._release_route(request)
 
     def _process_request_tick(self, request: Request) -> None:
         request.remaining_service_time -= 1
-        for address in request.path:
-            neuron = self.get_neuron(address)
-            if neuron is not None and neuron.current_request is request:
-                neuron.remaining_time = request.remaining_service_time
+        if not self.compact:
+            for address in request.path:
+                neuron = self.get_neuron(address)
+                if neuron is not None and neuron.current_request is request:
+                    neuron.remaining_time = request.remaining_service_time
 
         if request.remaining_service_time == 0:
             if self._needs_route_step(request):
@@ -942,22 +1057,31 @@ class BaseArchitecture(abc.ABC):
     def _complete_request(self, request: Request) -> None:
         request.mark_completed(self.current_tick)
         self.completed_count += 1
-        duration = self.current_tick - request.created_at_tick + 1
-        self.log_event(
-            "DONE",
-            f"Заявка #{request.id} (q={request.q_required}) завершена за {duration} т., "
-            f"из них в ожидании {request.waiting_ticks} т. Путь: {request.get_path_string()}",
-        )
-        self._release_processed_neurons(request, request.path)
+        if not self.compact:
+            duration = self.current_tick - request.created_at_tick + 1
+            self.log_event(
+                "DONE",
+                f"Заявка #{request.id} (q={request.q_required}) завершена за {duration} т., "
+                f"из них в ожидании {request.waiting_ticks} т. Путь: {request.get_path_string()}",
+            )
+        self._release_route(request)
 
-    def _release_processed_neurons(self, request: Request, path: List[Tuple[int, int]]) -> None:
-        for address in path:
+    def _release_route(self, request: Request) -> None:
+        for address in request.path:
             neuron = self.get_neuron(address)
-            if neuron is not None and neuron.current_request is request:
-                was_pending = neuron.pending_fault
-                neuron.finalize_computation(self.single_use)
-                if was_pending:
-                    self.log_event("FAULT", f"Нейрон {address} переведен в неисправное состояние после освобождения.")
+            if neuron is None:
+                continue
+            was_pending = neuron.pending_fault
+            if neuron.transit_request is request:
+                neuron.release_transit(self.single_use)
+            elif neuron.current_request is request:
+                if request.status == RequestStatus.COMPLETED:
+                    neuron.finalize_computation(self.single_use)
+                else:
+                    neuron.record_unprocessed()
+                    neuron.release_aborted()
+            if was_pending and not neuron.is_operational:
+                self.log_event("FAULT", f"Нейрон {address} переведен в неисправное состояние после освобождения.")
 
     def step_forward(self) -> None:
         if self.current_history_index < len(self.history) - 1:
@@ -995,9 +1119,13 @@ class BaseArchitecture(abc.ABC):
         self.logs.clear()
         self.history.clear()
         self.scheduled_faults.clear()
+        process = self.tick_faults
+        self.tick_faults = None
         self.reset_topology()
         if self.random_q_enabled and not self.random_q_seed_fixed:
             self.set_random_q(True, self.random_q_min, self.random_q_max)
+        if process:
+            self.set_tick_faults(process.probability, seed=process.seed, sample_size=process.sample_size)
         self._record_snapshot([])
         self.log_event("SYS", "Сброс архитектуры к начальному состоянию.")
 

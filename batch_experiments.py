@@ -1,8 +1,7 @@
 """Пакетные headless-эксперименты НС АЦП.
 
-Модуль не требует PySide6 и запускает одну или несколько серий по всем
-поддерживаемым топологиям. Результаты сохраняются в CSV, а рядом создаётся
-небольшой HTML-отчёт с графиками вероятности отказа.
+В режиме --study без --execute выводит только план. Завершённые повторы
+сохраняются в SQLite. Обычный режим сохраняет CSV и HTML.
 
 Пример:
 
@@ -14,15 +13,263 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import html
-from collections import defaultdict
-from dataclasses import asdict, dataclass
+import json
+import random
+from collections import Counter, defaultdict
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Iterable, Optional
 
 from controller import SimulationController
+from experiment_archive import CALIBRATION, SURVIVAL_TARGET, survival_metrics
+from formulas import FormulaSettings
 from generate_analytics import _factories
-from models import ArrivalMode, BaseArchitecture, NeuronState
+from models import ArrivalMode, BaseArchitecture, NeuronState, RequestStatus
+from topologies import Matrix16Architecture, PyramidalArchitecture, RhomboidArchitecture, shaped_widths, vulnerable_count
+
+
+@dataclass(frozen=True)
+class StudyCase:
+    """Фиксированные условия серии. Номера отключённых входов начинаются с 1."""
+
+    topology: str
+    layers: int
+    inputs: int
+    probability: float
+    factor: str = "Базовая конфигурация"
+    links: int = 3
+    disabled: tuple[int, ...] = ()
+    growth: int = 1
+    shrink: int = 1
+    turn: int | None = None
+    initial: tuple[int, int] = (0, 0)
+    per_input: int = 100_000
+    interval: int = 1_000
+    seed: int = 20261212
+
+    def __post_init__(self):
+        if self.topology not in ("matrix16", "pyramid", "rhombus") or not 12 <= self.layers <= 16:
+            raise ValueError("Для серии нужны известная топология и 12–16 слоёв")
+        if not 4 <= self.inputs <= 8 or (self.topology == "matrix16" and self.inputs != 8):
+            raise ValueError("У матрицы 8 входов, у остальных топологий от 4 до 8")
+        if self.links not in (2, 3, 4) or not 0 <= self.probability <= 1:
+            raise ValueError("Проверьте число связей и вероятность")
+        if self.per_input < 1 or self.interval < 1:
+            raise ValueError("Число заявок и шаг срезов должны быть положительными")
+        if (len(set(self.disabled)) != len(self.disabled) or len(self.disabled) > min(4, self.inputs - 1)
+                or any(not 1 <= i <= self.inputs for i in self.disabled)):
+            raise ValueError("Проверьте номера отключённых входов")
+        capacity = vulnerable_count(self.widths, protect_outputs=self.topology == "matrix16")
+        if not 0 <= self.initial[0] <= self.initial[1] <= capacity + len(self.disabled):
+            raise ValueError("Начальное число ограничений превышает размер сети")
+
+    @property
+    def widths(self) -> list[int]:
+        if self.topology == "matrix16":
+            return [8] * self.layers
+        return shaped_widths(self.topology, self.layers, self.inputs, self.growth, self.shrink, self.turn,
+                             max_width=8, mirrored=self.topology == "rhombus" and self.turn is None)
+
+    @property
+    def key(self) -> str:
+        settings = json.dumps(asdict(self), sort_keys=True).encode()
+        return hashlib.sha256(settings).hexdigest()[:20]
+
+    def build(self, repetition: int, *, compact: bool = True):
+        seeds = random.Random(f"{self.seed}:repeat:{repetition}")
+        q_seed, initial_seed, dynamic_seed = [seeds.randrange(2**63) for _ in range(3)]
+        limits = [0 if i in self.disabled else self.per_input for i in range(1, self.inputs + 1)]
+        settings = dict(input_request_limits=limits, connection_count=self.links,
+                        return_to_origin=True, formulas=FormulaSettings(first="rank"))
+        if self.topology == "matrix16":
+            arch = Matrix16Architecture(rows=self.layers, **settings)
+        else:
+            cls = PyramidalArchitecture if self.topology == "pyramid" else RhomboidArchitecture
+            arch = cls(widths=self.widths, **settings)
+        arch.compact = compact
+        arch.set_history_enabled(not compact)
+        for port in self.disabled:
+            arch.toggle_neuron_fault(0, port - 1)
+        arch.set_random_q(True, min_q=4, max_q=self.layers, seed=q_seed)
+        # Поток занимает место в стартовом лимите, но в статистику поломок не попадает.
+        low, high = self.initial
+        off = len(self.disabled)
+        count = random.Random(f"{initial_seed}:count").randint(max(low, off), max(high, off)) - off
+        initial = arch.randomize_faults(count=count, seed=initial_seed)
+        arch.set_tick_faults(self.probability, seed=dynamic_seed)
+        return arch, {"q_seed": q_seed, "initial_seed": initial_seed, "fault_seed": dynamic_seed,
+                      "initial_nodes": initial, "initial_count": len(initial)}
+
+
+def study_plan(*, calibration: bool, probability: Optional[float] = None, **settings) -> list[StudyCase]:
+    """Сначала калибровка. В основной серии каждый вариант строится заново от базы."""
+    if not calibration and probability is None:
+        raise ValueError("Для основной серии укажите вероятность после калибровки")
+    levels = (1e-5, 1e-6, 1e-7, 1e-8) if probability is None else (probability,)
+    cases = []
+    for layers in range(12, 17):
+        for topology in ("matrix16", "pyramid", "rhombus"):
+            base = StudyCase(topology, layers, 8 if topology == "matrix16" else 4,
+                             levels[0], **settings)
+            if calibration:
+                cases.extend(replace(base, factor=CALIBRATION, probability=p, initial=(0, 0))
+                             for p in levels)
+                continue
+            cases.append(base)
+            cases.append(replace(base, factor="Контроль без отказов", probability=0, initial=(0, 0)))
+            for n in range(1, base.inputs // 2 + 1):
+                disabled = tuple(range(1, 2 * n, 2))
+                cases.append(replace(base, factor="Дополнительные каналы", disabled=disabled))
+            for links in (2, 4):
+                cases.append(replace(base, factor="Число связей", links=links))
+            for p in (1e-6, 1e-5, 1e-4, 1e-3):
+                if p != base.probability:
+                    cases.append(replace(base, factor="Вероятность за такт", probability=p))
+            if base.initial != (1, 20):
+                cases.append(replace(base, factor="Стартовые неисправности", initial=(1, 20)))
+            if topology == "matrix16":
+                continue
+            # Проверяем реальную форму. При восьми входах рост 1 и 2 даёт один профиль.
+            profiles = {tuple(base.widths)}
+            for inputs in range(4, 9):
+                for growth in (1, 2):
+                    variant = replace(base, factor="Входы и расширение", inputs=inputs, growth=growth,
+                                      shrink=growth if topology == "rhombus" else 1)
+                    if tuple(variant.widths) not in profiles:
+                        profiles.add(tuple(variant.widths))
+                        cases.append(variant)
+            if topology == "rhombus":
+                middle = layers // 2 + 1
+                for turn in (middle - 1, middle, middle + 1):
+                    for shrink in (1, 2):
+                        variant = replace(base, factor="Начало и шаг сужения", turn=turn, shrink=shrink)
+                        if tuple(variant.widths) not in profiles:
+                            profiles.add(tuple(variant.widths))
+                            cases.append(variant)
+    return cases
+
+
+def collect_study_run(case: StudyCase, repetition: int):
+    """Та же модель такта, с накоплением итогов вместо копий завершённых заявок."""
+    arch, stats = case.build(repetition)
+    incoming = [[0, 0, 0] for _ in range(case.inputs)]  # принято, выпущено, отказано
+    outgoing = [0] * case.widths[-1]
+    blocked = [0] * case.layers
+    duration_histogram = Counter()
+    rejections = Counter()
+    reroutes = path_length = wait = active_peak = completed_with_faults = 0
+    first_rejection = None
+    samples = []
+
+    def sample():
+        faulty = sum(not n.is_operational for n in arch.all_neurons())
+        samples.append((arch.current_tick, arch.total_generated, arch.completed_count, arch.rejected_count, faulty))
+
+    sample()
+    next_sample = case.interval
+    while not arch.is_finished():
+        # Когда все пути уже построены, меняются только таймеры. Не перескакиваем
+        # через поступление, завершение, срез или отказ, даже в пустой сети.
+        if all(req.output_neuron is not None for req in arch.all_requests):
+            arrival = arch.next_arrival_tick()
+            event = min(arch.tick_faults.due, default=next_sample)
+            deadline = min((arch.current_tick + req.remaining_service_time for req in arch.all_requests),
+                           default=next_sample)
+            skip = min(next_sample, event, arrival or next_sample, deadline) - arch.current_tick - 1
+            if skip > 0:
+                for req in arch.all_requests:
+                    req.remaining_service_time -= skip
+                arch.current_tick += skip
+        arch.step_simulation()
+        active = []
+        for req in arch.all_requests:
+            if not req.is_finished():
+                active.append(req)
+                continue
+            row = incoming[req.origin_col]
+            row[0] += 1
+            if req.status == RequestStatus.COMPLETED:
+                row[1] += 1
+                outgoing[req.output_neuron[1]] += 1
+                # Отложенная неисправность вступает в силу в такт освобождения пути.
+                completed_with_faults += any(not arch.neurons_map[a].is_operational for a in req.path)
+            else:
+                row[2] += 1
+                # Путь проходит ровно один ряд за шаг, следующий ряд не был занят.
+                blocked[len(req.path)] += 1
+                rejections[req.rejection_reason] += 1
+                if first_rejection is None:
+                    first_rejection = arch.current_tick
+            duration_histogram[req.completed_at_tick - req.created_at_tick + 1] += 1
+            wait += req.waiting_ticks
+            path_length += len(req.path)
+            reroutes += sum(a[1] != b[1] for a, b in zip(req.path, req.path[1:]))
+        arch.all_requests = active
+        active_peak = max(active_peak, len(active))
+        if arch.current_tick == next_sample:
+            sample()
+            next_sample += case.interval
+    if samples[-1][0] != arch.current_tick:
+        sample()
+    if (arch.total_generated != arch.total_initial_requests or sum(outgoing) != arch.completed_count
+            or arch.completed_count + arch.rejected_count != arch.total_generated):
+        raise RuntimeError("Нарушен баланс заявок в серии " + case.key)
+
+    # В режиме «Все» для каждого узла число испытаний равно такту первого
+    # срабатывания либо длине прогона. Такт с отложенным отказом входит в счётчик.
+    initial = set(stats["initial_nodes"])
+    triggered = {(r, c): tick for tick, r, c in arch.tick_faults.triggered}
+    layers = []
+    for row in arch.neurons:
+        eligible = [n for n in row if n.row and not n.output_protected and n.address not in initial]
+        checks = sum(triggered.get(n.address, arch.current_tick) for n in eligible)
+        hits = sum(n.address in triggered for n in eligible)
+        layers.append((len(row), sum(n.address in initial for n in row), checks, hits))
+    stats.update(survival_metrics(arch.widths, samples[-1][-1], protect_outputs=arch.protect_outputs))
+    stats.update(inputs=incoming, outputs=outgoing, layers=layers, blocked=blocked, first_rejection=first_rejection,
+                 first_dynamic=min(triggered.values(), default=None), rejection_reasons=dict(rejections),
+                 durations=dict(duration_histogram), waiting_ticks=wait, reroutes=reroutes,
+                 path_length=path_length, active_peak=active_peak, completed_with_faults=completed_with_faults,
+                 worked_neurons=sum(n.processed_requests_count > 0 for n in arch.all_neurons()))
+    return arch, stats, samples
+
+
+def execute_study(cases: list[StudyCase], db_path: Path, repeats: int = 8, workers: int = 1) -> None:
+    """Запись завершённых прогонов одним процессом. При повторном запуске пропускаем готовые."""
+    from concurrent.futures import ProcessPoolExecutor
+    from analytics_db import AnalyticsRecorder
+
+    if repeats < 1 or workers < 1:
+        raise ValueError("Число повторов и процессов должно быть положительным")
+    with AnalyticsRecorder(db_path) as recorder:
+        done = set(map(tuple, recorder.db.execute("SELECT case_id,repetition FROM study_runs")))
+        jobs = [(case, i) for case in cases for i in range(1, repeats + 1) if (case.key, i) not in done]
+        if not jobs:
+            return
+        def save(case, i, result):
+            recorder.save_study_run(case.key, i, asdict(case), *result)
+            print(f"{case.key} · {case.factor} · повтор {i}/{repeats}", flush=True)
+
+        if workers == 1:
+            for case, i in jobs:
+                save(case, i, collect_study_run(case, i))
+        else:
+            from concurrent.futures import FIRST_COMPLETED, wait
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                # Ограничиваем число результатов в памяти, пока SQLite занят записью.
+                queue = iter(jobs)
+                pending = {}
+                while True:
+                    while len(pending) < workers * 2 and (job := next(queue, None)):
+                        pending[pool.submit(collect_study_run, *job)] = job
+                    if not pending:
+                        break
+                    ready, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in ready:
+                        case, i = pending.pop(future)
+                        save(case, i, future.result())
 
 
 @dataclass
@@ -356,11 +603,43 @@ def main() -> None:
     parser.add_argument("--topologies", default="", help="ограничить топологии, через запятую")
     parser.add_argument("--mode", choices=[mode.value for mode in ArrivalMode], default=ArrivalMode.POISSON.value)
     parser.add_argument("--fault-mode", choices=["immediate", "scheduled"], default="immediate")
-    parser.add_argument("--repetitions", type=int, default=1)
+    parser.add_argument("--repetitions", type=int)
     parser.add_argument("--seed", type=int, default=20261113)
     parser.add_argument("--max-ticks", type=int, default=20_000)
+    parser.add_argument("--study", choices=("calibration", "main"), help="Предпросмотр плана серий")
+    parser.add_argument("--execute", action="store_true", help="Выполнить план --study")
+    parser.add_argument("--probability", type=float, help="Один уровень калибровки или базовая вероятность серии")
+    parser.add_argument("--initial", type=int, nargs=2, metavar=("MIN", "MAX"), default=(0, 0),
+                        help="Диапазон стартового лимита с учётом отключённых потоков в основной серии")
+    parser.add_argument("--per-input", type=int, default=100_000)
+    parser.add_argument("--interval", type=int, default=1000, help="Шаг срезов в тактах")
+    parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--db", type=Path, default=Path(__file__).with_name("analytics") / "simulation.sqlite")
     args = parser.parse_args()
 
+    if args.study:
+        if args.study == "calibration" and any(args.initial):
+            parser.error("Калибровка выполняется без стартовых неисправностей")
+        try:
+            cases = study_plan(calibration=args.study == "calibration", probability=args.probability,
+                               per_input=args.per_input, interval=args.interval, seed=args.seed,
+                               initial=tuple(args.initial))
+        except ValueError as exc:
+            parser.error(str(exc))
+        repeats = 8 if args.repetitions is None else args.repetitions
+        if args.execute:
+            execute_study(cases, args.db, repeats, args.workers)
+        else:
+            for case in cases:
+                preview = dict(asdict(case), widths=case.widths, key=case.key)
+                if case.factor == CALIBRATION:
+                    preview.update(target_survival=SURVIVAL_TARGET,
+                                   vulnerable=vulnerable_count(case.widths, protect_outputs=case.topology == "matrix16"))
+                print(json.dumps(preview, ensure_ascii=False))
+            print(f"Конфигураций {len(cases)}, повторов {repeats}. Только предпросмотр.")
+        return
+    if args.execute:
+        parser.error("--execute требует --study")
     topologies = [item.strip() for item in args.topologies.split(",") if item.strip()] or None
     rows, csv_path, html_path = run_batch(
         output_dir=args.output_dir,
@@ -370,7 +649,7 @@ def main() -> None:
         failure_counts=_parse_list(args.fault_counts, int),
         arrival_mode=args.mode,
         failure_mode=args.fault_mode,
-        repetitions=args.repetitions,
+        repetitions=1 if args.repetitions is None else args.repetitions,
         seed=args.seed,
         max_ticks=args.max_ticks,
         topologies=topologies,

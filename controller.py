@@ -19,7 +19,6 @@ class SimulationController:
         self.listeners: Dict[str, List[Callable]] = {
             "tick": [],
             "state_change": [],
-            "log": [],
             "reset": []
         }
 
@@ -111,6 +110,10 @@ class SimulationController:
 
     def set_speed(self, speed_ms: int) -> None:
         self.speed_ms = speed_ms
+
+    def set_tick_faults(self, probability: Optional[float], *, seed: int, sample_size: Optional[int]) -> None:
+        self.arch.set_tick_faults(probability, seed=seed, sample_size=sample_size)
+        self.notify("tick", self.current_tick)
 
     def set_return_to_origin(self, val: bool) -> None:
         """Переключение режима маршрутизации (возврат в ячейку / движение вниз при смещении)."""

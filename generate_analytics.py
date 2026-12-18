@@ -23,8 +23,12 @@ Factory = Callable[[int, int, bool], BaseArchitecture]
 def _factories() -> list[tuple[str, Factory]]:
     return [
         ("matrix16", lambda q, n, back: Matrix16Architecture(q, n, return_to_origin=back)),
-        ("pyramid", lambda q, n, back: PyramidalArchitecture(shaped_widths("pyramid", 16, 4, 1), q, n)),
-        ("rhombus", lambda q, n, back: RhomboidArchitecture(shaped_widths("rhombus", 16, 4, 1), q, n)),
+        ("pyramid", lambda q, n, back: PyramidalArchitecture(
+            shaped_widths("pyramid", 16, 4, 1), q, n, return_to_origin=back,
+        )),
+        ("rhombus", lambda q, n, back: RhomboidArchitecture(
+            shaped_widths("rhombus", 16, 4, 1), q, n, return_to_origin=back,
+        )),
     ]
 
 
@@ -43,14 +47,12 @@ def _record_until_finished(
 
 
 def _fault_address(architecture: BaseArchitecture) -> tuple[int, int] | None:
-    candidates = [
-        node.get("address")
-        for node in architecture.get_topology_info().get("nodes", [])
-        if node.get("address") and node["address"][0] > 0
-    ]
-    if not candidates:
-        candidates = [node.get("address") for node in architecture.get_topology_info().get("nodes", [])]
-    address = candidates[0] if candidates else None
+    nodes = architecture.get_topology_info().get("nodes", [])
+    for node in nodes:
+        address = node.get("address")
+        if address and address[0] > 0:
+            return tuple(address)
+    address = nodes[0].get("address") if nodes else None
     return tuple(address) if address else None
 
 
@@ -68,8 +70,7 @@ def generate(db_path: str | Path, *, replace: bool = False) -> list[dict[str, in
             steps = _record_until_finished(SimulationController(baseline), recorder)
             results.append({"run_id": run_id, "scenario": f"{name}:baseline", "steps": steps})
 
-            # Fault run: one busy-neuron fault is deferred, then the system is
-            # allowed to finish with the recorded failure visible in the DB.
+            # Fault run: inject one fault after the first tick.
             faulty = factory(3, 8, False)
             controller = SimulationController(faulty)
             run_id = recorder.start_run(
@@ -87,8 +88,8 @@ def generate(db_path: str | Path, *, replace: bool = False) -> list[dict[str, in
             steps = 1 + _record_until_finished(controller, recorder)
             results.append({"run_id": run_id, "scenario": f"{name}:fault", "steps": steps})
 
-            # Branch run: walk back in the Memento history, inject a different
-            # fault and continue from that checkpoint.
+            # Branch run: walk back in the Memento history, inject a fault,
+            # and continue from that checkpoint.
             branched = factory(4, 6, True)
             controller = SimulationController(branched)
             run_id = recorder.start_run(

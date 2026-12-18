@@ -8,6 +8,11 @@ from formulas import FormulaSettings
 from models import ArrivalMode, BaseArchitecture, Neuron, NeuronState, Request
 
 
+def vulnerable_count(widths: list[int], *, protect_outputs: bool) -> int:
+    """Число нейронов, подверженных отказам, до любых стартовых неисправностей."""
+    return sum(widths[1:-1] if protect_outputs else widths[1:])
+
+
 class ToroidalGridArchitecture(BaseArchitecture):
     """
     Тороидальная матричная архитектура 6x6.
@@ -145,6 +150,7 @@ class Matrix16Architecture(ToroidalGridArchitecture):
     _EDGE_TYPES = ("primary", "secondary", "tertiary", "fallback")
     requires_output = True
     has_output_neurons = True
+    protect_outputs = True
 
     def __init__(
         self, q_required: int = 4, total_initial_requests: Optional[int] = None,
@@ -153,6 +159,7 @@ class Matrix16Architecture(ToroidalGridArchitecture):
         input_request_limits: Optional[List[int]] = None,
         *,
         rows: int = ROWS,
+        transit_enabled: bool = False,
         input_precisions: Optional[List[Optional[int]]] = None,
         input_periods: Optional[List[Optional[int]]] = None,
         formulas: Optional[FormulaSettings] = None,
@@ -183,6 +190,7 @@ class Matrix16Architecture(ToroidalGridArchitecture):
         if len(self.input_periods) != inputs or any(period is not None and period < 1 for period in self.input_periods):
             raise ValueError("Период каждого входа должен быть положительным")
         self.connection_count = connection_count
+        self.transit_enabled = transit_enabled
         self.formulas = formulas
         super().__init__(
             rows=rows, cols=max(self.widths), q_required=q_required,
@@ -201,12 +209,27 @@ class Matrix16Architecture(ToroidalGridArchitecture):
 
     def reset_topology(self) -> None:
         self.neurons = [
-            [Neuron(row, col, is_output=self.has_output_neurons and row == self.rows - 1)
+            [Neuron(row, col, is_output=row == self.rows - 1, protect_output=self.protect_outputs)
              for col in range(width)]
             for row, width in enumerate(self.widths)
         ]
         self.neurons_map = {neuron.address: neuron for layer in self.neurons for neuron in layer}
         self.next_input_idx = 0
+        self._input_counts = [0] * self.input_columns_count
+        self._last_by_input: List[Optional[Request]] = [None] * self.input_columns_count
+
+    def _track_input(self, request: Request) -> None:
+        col = request.origin_col
+        if col is not None:
+            self._input_counts[col] += 1
+            self._last_by_input[col] = request
+
+    def _restore_from_snapshot(self, snapshot) -> None:
+        super()._restore_from_snapshot(snapshot)
+        self._input_counts = [0] * self.input_columns_count
+        self._last_by_input = [None] * self.input_columns_count
+        for request in self.all_requests:
+            self._track_input(request)
 
     @property
     def input_columns_count(self) -> int:
@@ -218,7 +241,7 @@ class Matrix16Architecture(ToroidalGridArchitecture):
         disabled = {n.col for n in self.neurons[0] if not n.input_stream_enabled}
         count = sum(limit for col, limit in enumerate(self.input_request_limits) if col not in disabled)
         if disabled:
-            count += sum(req.origin_col in disabled for req in self.all_requests)
+            count += sum(self._input_counts[col] for col in disabled)
         return min(count, self.total_initial_requests)
 
     def _connection_targets(self, col: int) -> List[Tuple[int, str]]:
@@ -230,16 +253,9 @@ class Matrix16Architecture(ToroidalGridArchitecture):
     def _pending_inputs(self) -> List[Tuple[Neuron, Optional[Request]]]:
         if self.next_input_idx >= self.total_initial_requests:
             return []
-        counts = [0] * self.input_columns_count
-        last_requests: List[Optional[Request]] = [None] * self.input_columns_count
-        for request in self.all_requests:
-            col = request.origin_col
-            if col is not None:
-                counts[col] += 1
-                last_requests[col] = request
         return [
-            (entry, last_requests[entry.col]) for entry in self.neurons[0]
-            if entry.input_stream_enabled and counts[entry.col] < self.input_request_limits[entry.col]
+            (entry, self._last_by_input[entry.col]) for entry in self.neurons[0]
+            if entry.input_stream_enabled and self._input_counts[entry.col] < self.input_request_limits[entry.col]
         ]
 
     def is_finished(self) -> bool:
@@ -262,10 +278,12 @@ class Matrix16Architecture(ToroidalGridArchitecture):
         if not remaining:
             return []
 
-        ready = [
-            entry for entry, previous in self._pending_inputs()
-            if entry.can_accept() and self._arrival_ready(entry, previous, tick, explicit_schedule)
-        ]
+        ready = []
+        for entry, previous in self._pending_inputs():
+            if not entry.can_accept() or (previous is not None and previous.completed_at_tick is None):
+                continue
+            if (explicit_schedule and previous is None) or tick >= self._arrival_tick(entry, previous):
+                ready.append(entry)
         ready.sort(key=lambda entry: (entry.col - self.input_cursor) % self.input_columns_count)
         selected = ready[:remaining]
         if selected:
@@ -279,23 +297,25 @@ class Matrix16Architecture(ToroidalGridArchitecture):
     def formula_values(self, entry: Neuron) -> dict[str, int]:
         return {
             "L": self.rows, "i": entry.col + 1,
-            "rank": sum(n.input_stream_enabled for n in self.neurons[0][:entry.col + 1]),
+            "rank": sum(n.input_stream_enabled and self.input_request_limits[n.col] > 0
+                        for n in self.neurons[0][:entry.col + 1]),
             "start": self.generation_start_tick, "period": self.generation_period,
             "q": self.input_precisions[entry.col] or self.q_required,
         }
 
-    def _arrival_ready(self, entry: Neuron, previous: Optional[Request], tick: int, explicit: bool) -> bool:
+    def _arrival_tick(self, entry: Neuron, previous: Optional[Request]) -> int:
         if previous is None:
-            if explicit:
-                return True
-            start = self.formulas.first_tick(self.formula_values(entry)) if self.formulas else self.generation_start_tick
-            return tick >= start
-        if previous.completed_at_tick is None:
-            return False
+            return self.formulas.first_tick(self.formula_values(entry)) if self.formulas else self.generation_start_tick
         delay = self.input_periods[entry.col]
         if delay is None:
-            delay = self.formulas.pause_ticks(self.formula_values(entry)) if self.formulas else self.generation_period
-        return tick >= previous.completed_at_tick + delay
+            delay = (self.formulas.pause_ticks(self.formula_values(entry))
+                     if self.formulas and self.formulas.period != "period" else self.generation_period)
+        return previous.completed_at_tick + delay
+
+    def next_arrival_tick(self) -> Optional[int]:
+        """Ближайшее поступление на входах, свободных в текущем такте."""
+        return min((self._arrival_tick(entry, previous) for entry, previous in self._pending_inputs()
+                    if previous is None or previous.completed_at_tick is not None), default=None)
 
     def get_candidate_neighbors(self, neuron: Neuron, request: Request) -> List[Tuple[Neuron, str]]:
         if neuron.row == self.rows - 1:
@@ -304,28 +324,39 @@ class Matrix16Architecture(ToroidalGridArchitecture):
             (self.neurons[neuron.row + 1][col % self.cols], direction)
             for col, direction in self._connection_targets(neuron.col)
         ]
-        if self.return_to_origin and neuron.col != request.origin_col:
-            # Сортируем только существующие связи. При равном расстоянии
-            # сохраняем обычный порядок: вниз, влево, вправо.
-            def distance_to_origin(candidate: Tuple[Neuron, str]) -> int:
-                delta = (candidate[0].col - request.origin_col) % self.cols
-                return min(delta, self.cols - delta)
+        return self._prioritize_return(candidates, request)
 
-            candidates.sort(key=distance_to_origin)
+    def _prioritize_return(self, candidates: List[Tuple[Neuron, str]], request: Request) -> List[Tuple[Neuron, str]]:
+        """Возврат на один столбец. Дальняя связь остаётся только для обхода."""
+        if not self.return_to_origin or len(candidates) < 2:
+            return candidates
+        vertical = candidates[0][0]
+        width = self.widths[vertical.row]
+        offset = (self.cols - self.widths[0]) // 2 - (self.cols - width) // 2
+        origin = max(0, min(width - 1, request.origin_col + offset))
+        delta = (origin - vertical.col) % width
+        if delta:
+            for index, (node, _) in enumerate(candidates[1:3], 1):
+                distance = (origin - node.col) % width
+                if min(distance, width - distance) < min(delta, width - delta):
+                    candidates.insert(0, candidates.pop(index))
+                    break
         return candidates
 
     def get_topology_info(self) -> Dict[str, Any]:
         topology = super().get_topology_info()
+        return self._describe_topology(topology, "matrix16", f"Тороидальная матрица {self.cols}×{self.rows}")
+
+    def _describe_topology(self, topology: Dict[str, Any], kind: str, name: str) -> Dict[str, Any]:
         for node in topology["nodes"]:
             node["is_output"] = node["row"] == self.rows - 1
             if node["is_output"]:
                 node["output_index"] = node["col"] + 1
-        return self._describe_topology(topology, "matrix16", f"Тороидальная матрица {self.cols}×{self.rows}")
-
-    def _describe_topology(self, topology: Dict[str, Any], kind: str, name: str) -> Dict[str, Any]:
+                node["output_protected"] = self.protect_outputs
         topology.update(
             type=kind, name=name, rows=self.rows, cols=self.cols, widths=self.widths,
             connection_count=self.connection_count,
+            transit_enabled=self.transit_enabled,
             input_request_limits=self.input_request_limits,
             input_precisions=self.input_precisions,
             input_periods=self.input_periods,
@@ -338,18 +369,35 @@ class Matrix16Architecture(ToroidalGridArchitecture):
 
     def _new_request(self, entry: Optional[Neuron], tick: int) -> Request:
         request = super()._new_request(entry, tick)
+        self._track_input(request)
         if entry is not None and self.input_precisions[entry.col] is not None:
             request.q_required = self.input_precisions[entry.col]
         elif entry is not None and self.formulas and self.random_q_enabled:
-            seed = f"{self.random_q_seed}:{request.id}:{entry.col}"
+            ordinal = self._input_counts[entry.col]
+            seed = f"{self.random_q_seed}:{ordinal}:{entry.col}"
             request.q_required = self.formulas.random_precision(self.formula_values(entry), seed)
         request.q_remaining = request.q_required
         request.service_time = self.request_duration(request.q_required, self.rows)
         request.remaining_service_time = request.service_time
         return request
 
+    def _try_route(self, request: Request, candidates: List[Tuple[Neuron, str]]) -> Optional[Tuple[Neuron, str]]:
+        """На первой подходящей связи вычисляем либо пропускаем сигнал при запасе слоёв."""
+        if not self.transit_enabled:
+            return super()._try_route(request, candidates)
+        layers_after_step = self.rows - len(request.path) - 1
+        stage = request.q_required - request.q_remaining + 1
+        for target, direction in candidates:
+            if layers_after_step == 0 and target.state != NeuronState.FREE:
+                continue
+            if request.q_remaining and target.accept_request(request, stage, single_use=self.single_use):
+                return target, direction
+            if request.q_remaining <= layers_after_step and target.accept_transit(request):
+                return target, direction
+        return None
+
     def _needs_route_step(self, request: Request) -> bool:
-        return len(request.path) < self.rows
+        return len(request.path) < self.rows or not request.is_pipeline_built()
 
     def _on_route_built(self, request: Request, last_neuron: Neuron) -> None:
         request.output_neuron = last_neuron.address
@@ -378,7 +426,8 @@ class Matrix16Architecture(ToroidalGridArchitecture):
             if node.trail_request_id == request.id:
                 node.trail_request_id = None
                 node.trail_color = None
-                node.has_computed = False
+                if not (self.transit_enabled and self.single_use):
+                    node.has_computed = False
 
 
 def shaped_widths(
@@ -416,7 +465,7 @@ class ShapedArchitecture(Matrix16Architecture):
     topology_key: str
     topology_name: str
     DEFAULT_WIDTHS: List[int]
-    has_output_neurons = False
+    protect_outputs = False
 
     def __init__(
         self, widths: Optional[List[int]] = None, q_required: Optional[int] = None,
@@ -429,14 +478,10 @@ class ShapedArchitecture(Matrix16Architecture):
         if q_required is None:
             q_required = min(4, len(profile))
         super().__init__(q_required=q_required, total_initial_requests=total_initial_requests,
-                         rows=len(profile), _widths=profile, return_to_origin=False, **settings)
+                         rows=len(profile), _widths=profile, return_to_origin=return_to_origin, **settings)
         self.single_use = single_use
         if generation_ticks is not None:
             self.set_generation_ticks(generation_ticks)
-
-    def set_return_to_origin(self, val: bool) -> None:
-        # Для форм переменной ширины сохраняем вертикальный приоритет после обхода.
-        super().set_return_to_origin(False)
 
     def _layer_offset(self, row: int) -> int:
         return (self.cols - self.widths[row]) // 2
@@ -455,8 +500,9 @@ class ShapedArchitecture(Matrix16Architecture):
     def get_candidate_neighbors(self, neuron: Neuron, request: Request) -> List[Tuple[Neuron, str]]:
         if neuron.row == self.rows - 1:
             return []
-        return [(self.neurons[neuron.row + 1][col], direction)
-                for col, direction, _ in self._links(neuron.row, neuron.col)]
+        candidates = [(self.neurons[neuron.row + 1][col], direction)
+                      for col, direction, _ in self._links(neuron.row, neuron.col)]
+        return self._prioritize_return(candidates, request)
 
     def get_topology_info(self) -> Dict[str, Any]:
         nodes, edges = [], []
@@ -466,7 +512,6 @@ class ShapedArchitecture(Matrix16Architecture):
                     "address": (row, col), "label": f"[{row}, {col}]", "row": row, "col": col,
                     "x": (self._layer_offset(row) + col + 0.5) / self.cols,
                     "y": (row + 0.5) / self.rows, "is_input": row == 0,
-                    "is_output": False,
                 })
                 if row < self.rows - 1:
                     for i, (target, _, wrapped) in enumerate(self._links(row, col)):

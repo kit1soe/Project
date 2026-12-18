@@ -17,11 +17,11 @@ from PySide6.QtGui import QFont, QPainter, QPen, QColor
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QPushButton, QLabel, QSpinBox, QDoubleSpinBox, QComboBox, QCheckBox,
-    QTextEdit, QSlider, QSplitter, QTabWidget, QScrollArea, QDialog, QDialogButtonBox
+    QTextEdit, QSlider, QSplitter, QTabWidget, QScrollArea, QDialog, QDialogButtonBox, QGroupBox
 )
 
 from models import BaseArchitecture, NeuronState, PlayState, RequestStatus
-from topologies import Matrix16Architecture, PyramidalArchitecture, RhomboidArchitecture
+from topologies import Matrix16Architecture, PyramidalArchitecture, RhomboidArchitecture, vulnerable_count
 from controller import SimulationController
 from analytics_db import AnalyticsRecorder
 from archive_view import AnalyticsPanel
@@ -60,6 +60,8 @@ class NeuronButton(QPushButton):
         q = info.get("q_required")
         req_id = info.get("request_id")
         req_color = info.get("request_color")
+        transit_id = info.get("transit_request_id")
+        transit_time = info.get("transit_remaining_time")
         trail_color = info.get("trail_color")
         trail_req_id = info.get("trail_request_id")
         has_computed: bool = info.get("has_computed", False)
@@ -73,7 +75,7 @@ class NeuronButton(QPushButton):
             status = "Неисправен"
             bg, fg, border, hover = "#381b1d", "#ef5350", "1px solid #c62828", "background-color: #4a2225;"
         elif state == NeuronState.BUSY:
-            c = req_color or "#00BCD4"
+            c = req_color or info.get("transit_color") or "#00BCD4"
             # Непрозрачный фон скрывает линии маршрута под текстом.
             bg, fg, hover = QColor(c).darker(240).name(), "#ffffff", ""
             precision = f"·q{q}" if q is not None else ""
@@ -85,6 +87,10 @@ class NeuronButton(QPushButton):
                 border = f"2px solid {c}"
             status = f"#{req_id}{precision} (T:{ticks_left}){suffix}"
             compact = (f"#{req_id}{precision}·{short}", f"#{req_id}·{short}", f"#{req_id}{precision}", f"#{req_id}")
+            if transit_id:
+                owner = f"#{req_id} " if req_id else ""
+                status = f"{owner}→#{transit_id}{suffix}" if req_id else f"Транзит #{transit_id}{suffix}"
+                compact = (f"{owner}→#{transit_id}",)
         elif is_input and not input_enabled:
             status = "Вход отключён"
             bg, fg, border, hover = "#302b1b", "#e8be57", "2px dashed #bb9239", "background-color: #40381e;"
@@ -125,13 +131,16 @@ class NeuronButton(QPushButton):
                 f"Входной поток: {'включён' if input_enabled else 'отключён'}\n"
                 "Нажмите, чтобы изменить состояние входа\n"
             )
-        elif is_output:
+        elif info.get("output_protected"):
             input_text = f"Индекс выхода: {self.address[1] + 1} · защищён от неисправностей\n"
+        elif is_output:
+            input_text = f"Индекс выхода: {self.address[1] + 1} · нажмите для изменения исправности\n"
         else:
             input_text = "Нажмите, чтобы изменить исправность нейрона\n"
         stage = f"звено {q_stage}" if q_stage else "выпуск" if is_output else "передача"
         current_request = f"#{req_id} (q={q}, {stage})" if req_id else "нет"
         lifetime = f"Осталось {ticks_left} из {info['service_time']} т.\n" if info.get("service_time") else ""
+        transit = f"Транзит: #{transit_id} (осталось {transit_time} т.)\n" if transit_id else ""
         self.setToolTip(
             f"Адрес: {self.address}\n"
             f"Состояние: {'Исправен' if is_operational else 'Неисправен'}\n"
@@ -139,7 +148,7 @@ class NeuronButton(QPushButton):
             f"Статус: {state.value}\n"
             f"Отложенная неисправность: {'да' if pending_fault else 'нет'}\n"
             f"Текущая заявка: {current_request}\n"
-            f"{lifetime}"
+            f"{lifetime}{transit}"
             f"Обработано этим узлом: {processed}\n"
             f"Отказов на этом узле: {unprocessed}"
         )
@@ -189,10 +198,6 @@ class TopologyCanvasWidget(QWidget):
         self.setMinimumSize(540, 440)
         self.rebuild_canvas()
 
-    def set_controller(self, ctrl: SimulationController) -> None:
-        self.ctrl = ctrl
-        self.rebuild_canvas()
-
     def rebuild_canvas(self) -> None:
         """Перестроение кнопок и связей при смене топологии."""
         # Удаляем старые кнопки
@@ -213,10 +218,8 @@ class TopologyCanvasWidget(QWidget):
             label = node.get("label", f"[{addr[0]}, {addr[1]}]")
             if node.get("is_output"):
                 label = f"Выход №{node['output_index']}\n{label}"
-            elif node["row"] == topo["rows"] - 1:
-                label = f"Узел №{node['col'] + 1}\n{label}"
             btn = NeuronButton(address=addr, label=label, parent=self)
-            if node.get("is_output"):
+            if node.get("output_protected"):
                 btn.setCursor(Qt.ArrowCursor)
             else:
                 btn.clicked.connect(lambda ch=False, a=addr: self.ctrl.toggle_fault(a[0], a[1]))
@@ -300,11 +303,13 @@ class TopologyCanvasWidget(QWidget):
         for req in self.ctrl.arch.all_requests:
             if req.status == RequestStatus.IN_PROGRESS and len(req.path) > 1:
                 glow_pen = QPen(QColor(req.color), 3.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-                painter.setPen(glow_pen)
+                transit = set(req.transit_path)
                 for source, target in zip(req.path, req.path[1:]):
                     p1 = self.node_positions.get(source)
                     p2 = self.node_positions.get(target)
                     if p1 and p2:
+                        glow_pen.setStyle(Qt.DashLine if target in transit else Qt.SolidLine)
+                        painter.setPen(glow_pen)
                         painter.drawLine(p1, p2)
 
     def refresh_views(self) -> None:
@@ -337,10 +342,9 @@ class MainWindow(QMainWindow):
         self.shape_settings["rhombus"] = ShapeSettings(mirrored=True)
         self.formulas = FormulaSettings()
         self.input_settings: dict[str, dict[str, list]] = {}
-        self.return_to_origin: bool = False
 
         self.arch: BaseArchitecture = Matrix16Architecture(
-            return_to_origin=self.return_to_origin, formulas=self.formulas,
+            return_to_origin=False, formulas=self.formulas,
         )
         self.arch.set_random_q(True, min_q=4, max_q=self.arch.rows)
         self.ctrl = SimulationController(self.arch, speed_ms=400)
@@ -358,17 +362,62 @@ class MainWindow(QMainWindow):
         self._apply_styles()
         self.refresh_all()
 
+    def _refresh_fault_controls(self) -> None:
+        scheduled = self.combo_fault_mode.currentData() == "scheduled"
+        available = self.arch.fault_candidate_count(exclude_scheduled=scheduled)
+        self.include_disabled.setEnabled(not scheduled and self.arch.current_tick == 0)
+        disabled = self._count_disabled_inputs()
+        maximum = available + disabled
+        minimum = max(disabled, int(available > 0))
+        self.chk_fault_count.setText(f"От {max(minimum, 1)} до этого числа")
+        if self.spin_faults.maximum() != maximum or self.spin_faults.minimum() != minimum:
+            self.spin_faults.setRange(minimum, maximum)
+            self.spin_faults.setSuffix(f" из {maximum}")
+        for control in (self.spin_faults, self.btn_all_faults, self.chk_fault_count, self.btn_random_faults):
+            control.setEnabled(available > 0)
+        self.tick_sample.setMaximum(vulnerable_count(self.arch.widths, protect_outputs=self.arch.protect_outputs))
+        process = self.arch.tick_faults
+        self.stop_tick_faults.setEnabled(process is not None)
+        self.tick_fault_status.setText(
+            f"Включено · p = {process.probability:g} · узлов за такт: {process.sample_size or 'все'} · seed {process.seed}"
+            if process else "Выключено. Проверка выполняется до поступления и движения заявок."
+        )
+
+    def _count_disabled_inputs(self) -> int:
+        if self.include_disabled.isEnabled() and self.include_disabled.isChecked():
+            return sum(not n.input_stream_enabled for n in self.arch.neurons[0])
+        return 0
+
+    def _set_tick_faults(self, enabled: bool) -> None:
+        seed = self.spin_fault_seed.value()
+        if seed < 0:
+            seed = random.SystemRandom().randrange(2**31)
+        probability = self.tick_probability.value() if enabled else None
+        sample = self.tick_sample.value() or None
+        self.ctrl.set_tick_faults(probability, seed=seed, sample_size=sample)
+        try:
+            self.analytics.record_action(self.arch, "tick_faults", {
+                "probability": probability, "seed": seed, "sample_size": sample,
+            })
+        except (sqlite3.Error, OSError) as exc:
+            self._report_save_error(exc)
+
+    def _select_all_faults(self) -> None:
+        self.chk_fault_count.setChecked(False)
+        self.spin_faults.setValue(self.spin_faults.maximum())
+
     def _randomize_faults(self) -> None:
         seed = self.spin_fault_seed.value()
         seed = random.SystemRandom().randrange(2**31) if seed < 0 else seed
         limit = self.spin_faults.value()
         random_count = self.chk_fault_count.isChecked()
         mode = self.combo_fault_mode.currentData()
-        upper = min(limit, self.arch.fault_candidate_count(exclude_scheduled=mode == "scheduled"))
-        count = random.Random(f"{seed}:count").randint(1, upper) if random_count and upper else upper
+        disabled = self._count_disabled_inputs()
+        upper = min(limit - disabled, self.arch.fault_candidate_count(exclude_scheduled=mode == "scheduled"))
+        count = random.Random(f"{seed}:count").randint(int(not disabled), upper) if random_count and upper else upper
         probability = self.spin_fault_probability.value()
         payload = {"count": count, "count_limit": limit, "random_count": random_count,
-                   "probability": probability, "seed": seed}
+                   "probability": probability, "seed": seed, "disabled_in_limit": disabled}
         if mode == "scheduled":
             plan = self.ctrl.schedule_random_faults(count=count, probability=probability, seed=seed)
             payload["plan"] = plan
@@ -381,12 +430,13 @@ class MainWindow(QMainWindow):
             outcome = "Активировано или отложено"
         try:
             self.analytics.record_action(self.arch, action, {**payload, "affected": affected})
-            self.analytics.update_run_metadata(
-                failure_mode=mode, failure_target_count=count, failure_probability=probability, failure_seed=seed,
-            )
+            if self.arch.tick_faults is None:
+                self.analytics.update_run_metadata(
+                    failure_mode=mode, failure_target_count=count, failure_probability=probability, failure_seed=seed,
+                )
         except (sqlite3.Error, OSError) as exc:
             self._report_save_error(exc)
-        self.lbl_fault_result.setText(f"Выбрано для проверки: {count} · {outcome.lower()}: {affected} · Seed: {seed}")
+        self.lbl_fault_result.setText(f"Узлов проверено: {count} · {outcome.lower()}: {affected} · потоков в лимите: {disabled} · seed {seed}")
         self.refresh_all()
 
     def _init_ui(self) -> None:
@@ -396,7 +446,7 @@ class MainWindow(QMainWindow):
         main_layout.setContentsMargins(10, 10, 10, 10)
         main_layout.setSpacing(8)
 
-        workspace_tabs = QTabWidget()
+        self.workspace_tabs = QTabWidget()
         simulation_page = QWidget()
         simulation_layout = QVBoxLayout(simulation_page)
         simulation_layout.setContentsMargins(6, 8, 6, 4)
@@ -483,7 +533,7 @@ class MainWindow(QMainWindow):
         self.spin_n.valueChanged.connect(self._on_topo_changed)
         params_bar.addWidget(self.spin_n)
 
-        params_bar.addWidget(QLabel("Алгоритм:"))
+        params_bar.addWidget(QLabel("После обхода:"))
         self.combo_mode = QComboBox()
         self.combo_mode.addItem("Возврат в исходный столбец", True)
         self.combo_mode.addItem("Вниз по новому столбцу", False)
@@ -510,17 +560,34 @@ class MainWindow(QMainWindow):
         parameters = QWidget()
         parameter_layout = QVBoxLayout(parameters)
         parameter_layout.addLayout(params_bar)
+        method_bar = QHBoxLayout()
+        method_bar.addWidget(QLabel("Метод ОИН:"))
+        self.combo_method = QComboBox()
+        self.combo_method.addItem("По умолчанию", False)
+        self.combo_method.addItem("Тестовый — с транзитом", True)
+        self.combo_method.setToolTip(
+            "На первой доступной связи нейрон вычисляет или передаёт сигнал без обработки, "
+            "если оставшихся слоёв хватит для q."
+        )
+        self.combo_method.currentIndexChanged.connect(self._on_method_changed)
+        method_bar.addWidget(self.combo_method)
+        method_bar.addWidget(QLabel("Выберите до запуска или после сброса."))
+        method_bar.addStretch()
+        parameter_layout.addLayout(method_bar)
         settings_tabs.addTab(parameters, "Заявки и связи")
         settings_button.clicked.connect(settings.open)
 
         fault_bar = QHBoxLayout()
         fault_bar.setSpacing(8)
-        fault_bar.addWidget(QLabel("Число узлов:"))
+        fault_bar.addWidget(QLabel("Узлов для проверки:"))
         self.spin_faults = QSpinBox()
-        self.spin_faults.setRange(1, 100)
-        self.spin_faults.setValue(1)
+        self.spin_faults.setRange(0, 0)
         self.spin_faults.setToolTip("Количество выбранных узлов. В случайном режиме это верхняя граница.")
         fault_bar.addWidget(self.spin_faults)
+        self.btn_all_faults = QPushButton("Все")
+        self.btn_all_faults.setToolTip("Выбрать все доступные узлы для проверки с заданной вероятностью")
+        self.btn_all_faults.clicked.connect(self._select_all_faults)
+        fault_bar.addWidget(self.btn_all_faults)
         self.chk_fault_count = QCheckBox("От 1 до этого числа")
         self.chk_fault_count.setToolTip("Количество выбирается заново при каждом нажатии «Сгенерировать».")
         fault_bar.addWidget(self.chk_fault_count)
@@ -528,35 +595,70 @@ class MainWindow(QMainWindow):
         self.spin_fault_probability = QDoubleSpinBox()
         self.spin_fault_probability.setRange(0.0, 1.0)
         self.spin_fault_probability.setSingleStep(0.00001)
-        self.spin_fault_probability.setDecimals(6)
+        self.spin_fault_probability.setDecimals(10)
         self.spin_fault_probability.setValue(1.0)
-        self.spin_fault_probability.setToolTip("Вероятность применения отказа к каждому выбранному нейрону")
+        self.spin_fault_probability.setToolTip("Отдельная проверка каждого выбранного нейрона при нажатии «Сгенерировать»")
         fault_bar.addWidget(self.spin_fault_probability)
-        fault_bar.addWidget(QLabel("Seed:"))
+        fault_bar.addStretch(1)
+
+        seed_bar = QHBoxLayout()
+        seed_bar.addWidget(QLabel("Seed для обоих режимов"))
         self.spin_fault_seed = QSpinBox()
         self.spin_fault_seed.setRange(-1, 2_147_483_647)
         self.spin_fault_seed.setValue(-1)
         self.spin_fault_seed.setSpecialValueText("случайный")
-        self.spin_fault_seed.setToolTip("-1 — новый случайный seed при каждом запуске")
-        fault_bar.addWidget(self.spin_fault_seed)
+        self.spin_fault_seed.setToolTip("Seed для обоих режимов. При значении «случайный» каждое включение даёт новый seed.")
+        seed_bar.addWidget(self.spin_fault_seed)
+        seed_bar.addStretch(1)
+        generation_bar = QHBoxLayout()
         self.btn_random_faults = QPushButton("Сгенерировать")
         self.combo_fault_mode = QComboBox()
         self.combo_fault_mode.addItem("Сразу", "immediate")
         self.combo_fault_mode.addItem("Распределить по времени", "scheduled")
         self.combo_fault_mode.setToolTip("Сразу отключить выбранные узлы или запланировать их отказы на будущие такты")
-        fault_bar.addWidget(self.combo_fault_mode)
+        self.combo_fault_mode.currentIndexChanged.connect(self._refresh_fault_controls)
+        generation_bar.addWidget(self.combo_fault_mode)
+        generation_bar.addStretch(1)
         self.btn_random_faults.setToolTip("Сделать неисправными рабочие нейроны сейчас или на будущих тактах")
         self.btn_random_faults.clicked.connect(self._randomize_faults)
-        fault_bar.addWidget(self.btn_random_faults)
+        generation_bar.addWidget(self.btn_random_faults)
 
-        fault_bar.addStretch(1)
         failures = QWidget()
         failures_layout = QVBoxLayout(failures)
-        failures_layout.addLayout(fault_bar)
+        failures_layout.addLayout(seed_bar)
+        once = QGroupBox("Разовая генерация")
+        once_layout = QVBoxLayout(once)
+        once_layout.addLayout(fault_bar)
+        self.include_disabled = QCheckBox("На такте 0 учитывать отключённые потоки в общем лимите")
+        self.include_disabled.toggled.connect(self._refresh_fault_controls)
+        once_layout.addWidget(self.include_disabled)
+        once_layout.addLayout(generation_bar)
         self.lbl_fault_result = QLabel()
-        failures_layout.addWidget(self.lbl_fault_result)
+        once_layout.addWidget(self.lbl_fault_result)
+        failures_layout.addWidget(once)
+        continuous = QGroupBox("На каждом такте")
+        tick_layout = QVBoxLayout(continuous)
+        tick_bar = QHBoxLayout()
+        self.tick_sample = QSpinBox()
+        self.tick_sample.setSpecialValueText("Все")
+        self.tick_sample.setToolTip("При ограничении числа узлов выборка меняется каждый такт.")
+        self.tick_probability = QDoubleSpinBox()
+        self.tick_probability.setDecimals(10)
+        self.tick_probability.setRange(0, 1)
+        self.tick_probability.setSingleStep(0.00000001)
+        self.tick_probability.setValue(0.00001)
+        self.apply_tick_faults = QPushButton("Включить / обновить")
+        self.apply_tick_faults.clicked.connect(lambda: self._set_tick_faults(True))
+        self.stop_tick_faults = QPushButton("Выключить")
+        self.stop_tick_faults.clicked.connect(lambda: self._set_tick_faults(False))
+        for control in (QLabel("Узлов"), self.tick_sample, QLabel("Вероятность на узел"),
+                        self.tick_probability, self.apply_tick_faults, self.stop_tick_faults):
+            tick_bar.addWidget(control)
+        tick_layout.addLayout(tick_bar)
+        self.tick_fault_status = QLabel()
+        tick_layout.addWidget(self.tick_fault_status)
+        failures_layout.addWidget(continuous)
         settings_tabs.addTab(failures, "Неисправности")
-        self.settings_dialog = settings
 
         # 3. Рабочая область: Графический канвас слева, статистика и лог справа
         splitter = QSplitter(Qt.Horizontal)
@@ -638,6 +740,7 @@ class MainWindow(QMainWindow):
         self.spin_arrival_period.valueChanged.connect(self._on_arrival_schedule_changed)
         parameter_layout.addLayout(arrival_bar)
         done = QDialogButtonBox(QDialogButtonBox.Close)
+        done.button(QDialogButtonBox.Close).setText("Закрыть")
         done.rejected.connect(settings.close)
         settings_layout.addWidget(done)
 
@@ -672,11 +775,11 @@ class MainWindow(QMainWindow):
         splitter.setSizes([900, 310])
 
         simulation_layout.addWidget(splitter, 1)
-        workspace_tabs.addTab(simulation_page, "Симуляция")
+        self.workspace_tabs.addTab(simulation_page, "Симуляция")
 
         self.analytics_panel = AnalyticsPanel(self.analytics)
-        workspace_tabs.addTab(self.analytics_panel, "Аналитика")
-        main_layout.addWidget(workspace_tabs, 1)
+        self.workspace_tabs.addTab(self.analytics_panel, "Аналитика")
+        main_layout.addWidget(self.workspace_tabs, 1)
 
     def _apply_styles(self) -> None:
         self.setStyleSheet("""
@@ -761,14 +864,17 @@ class MainWindow(QMainWindow):
             }
         """)
 
+    def _on_method_changed(self, _index: int) -> None:
+        self.arch.transit_enabled = self.combo_method.currentData()
+        self.refresh_all()
+
     def _on_routing_mode_changed(self, index: int) -> None:
         """Переключение режима маршрутизации (возврат в ячейку / идти вниз при смещении)."""
         self.ctrl.set_return_to_origin(bool(self.combo_mode.currentData()))
-        self.return_to_origin = self.arch.return_to_origin
         try:
             self.analytics.record_snapshot(
                 self.arch, action_type="routing_mode",
-                payload={"return_to_origin": self.return_to_origin},
+                payload={"return_to_origin": self.arch.return_to_origin},
             )
         except (sqlite3.Error, OSError) as exc:
             self._report_save_error(exc)
@@ -781,8 +887,6 @@ class MainWindow(QMainWindow):
         if period == Matrix16Architecture.default_input_period(self.arch.rows):
             period = Matrix16Architecture.default_input_period(profile.layers)
         self.ctrl.pause()
-        self.combo_mode.setEnabled(key == "matrix16")
-        self.combo_mode.setToolTip("После обхода пирамида и ромб продолжают движение вниз" if key != "matrix16" else "")
         settings = self.input_settings.get(key, {})
         columns = Matrix16Architecture.COLS if key == "matrix16" else profile.inputs
         settings = {name: list(values[:columns]) + [None] * max(0, columns - len(values))
@@ -793,9 +897,10 @@ class MainWindow(QMainWindow):
             settings["input_request_limits"] = [default_limit if value is None else value
                                                  for value in settings["input_request_limits"]]
         common = dict(q_required=min(4, profile.layers), total_initial_requests=cap,
+                      transit_enabled=self.combo_method.currentData(), return_to_origin=self.arch.return_to_origin,
                       connection_count=self.spin_connections.value(), formulas=self.formulas, **settings)
         if key == "matrix16":
-            self.arch = Matrix16Architecture(rows=profile.layers, return_to_origin=self.return_to_origin, **common)
+            self.arch = Matrix16Architecture(rows=profile.layers, **common)
         else:
             architecture = PyramidalArchitecture if key == "pyramid" else RhomboidArchitecture
             self.arch = architecture(widths=profile.widths(key), **common)
@@ -854,7 +959,7 @@ class MainWindow(QMainWindow):
 
     def _record_request_tick(self) -> None:
         snapshot = self.arch.history[self.arch.current_history_index]
-        types = {"INPUT", "ROUTE", "OUTPUT", "DONE", "REJECT"}
+        types = {"INPUT", "ROUTE", "TRANSIT", "OUTPUT", "DONE", "REJECT"}
         if any(event["type"] in types or event["type"].startswith("FAULT") for event in snapshot.new_logs):
             self.analytics.record_snapshot(self.arch)
 
@@ -976,11 +1081,7 @@ class MainWindow(QMainWindow):
             self.btn_play.setText("Пауза")
             if not self.timer.isActive():
                 self.timer.start(self.ctrl.speed_ms)
-        elif state == PlayState.PAUSED:
-            self.btn_play.setText("Пуск")
-            if self.timer.isActive():
-                self.timer.stop()
-        elif state in (PlayState.STOPPED, PlayState.FINISHED):
+        elif state in (PlayState.PAUSED, PlayState.STOPPED, PlayState.FINISHED):
             self.btn_play.setText("Пуск")
             if self.timer.isActive():
                 self.timer.stop()
@@ -995,6 +1096,7 @@ class MainWindow(QMainWindow):
         if self.timer.isActive():
             self.timer.stop()
         self.btn_play.setText("Пуск")
+        self.lbl_fault_result.clear()
         title = self.combo_topo.currentText()
         self.analytics.prepare_run({"experiment_name": f"{title} · ручной прогон", "failure_mode": "none"})
         self.refresh_all()
@@ -1004,6 +1106,7 @@ class MainWindow(QMainWindow):
             return
 
         self.canvas.refresh_views()
+        self._refresh_fault_controls()
 
         total_hist = len(self.arch.history) - 1
         curr_idx = self.arch.current_history_index
@@ -1014,6 +1117,9 @@ class MainWindow(QMainWindow):
         self.timeline_slider.blockSignals(False)
 
         self.lbl_tick.setText(f"Такт: {self.arch.current_tick} ({curr_idx}/{total_hist})")
+        self.combo_method.setEnabled(
+            total_hist == 0 and self.analytics.run_id is None and self.ctrl.state != PlayState.PLAYING
+        )
 
         if self.combo_mode.currentData() != self.arch.return_to_origin:
             self.combo_mode.blockSignals(True)
@@ -1029,6 +1135,8 @@ class MainWindow(QMainWindow):
         legend = "   ".join(directions[:self.arch.connection_count])
         if self.arch.return_to_origin:
             legend += "   ·   С возвратом к исходному столбцу"
+        if self.arch.transit_enabled:
+            legend += "   ·   →# и цветной пунктир — транзит"
         self.matrix_legend.setText(legend)
 
         for control, value in (
@@ -1066,6 +1174,8 @@ class MainWindow(QMainWindow):
                 color = "#66bb6a"
             elif etype == "BUILT":
                 color = "#ab47bc"
+            elif etype == "TRANSIT":
+                color = "#4dd0b0"
             elif etype == "ROUTE":
                 color = "#4fc3f7"
             elif etype == "INPUT":
@@ -1097,6 +1207,8 @@ def run_gui():
     if app is None:
         app = QApplication(sys.argv)
     window = MainWindow()
+    if "--analytics" in sys.argv:
+        window.workspace_tabs.setCurrentWidget(window.analytics_panel)
     window.show()
     return app.exec()
 

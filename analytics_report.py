@@ -5,8 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
-from html import escape
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +17,8 @@ def _json_script(value: Any) -> str:
 
 def load_report_data(db_path: str | Path) -> dict[str, Any]:
     path = Path(db_path)
-    with sqlite3.connect(path) as db:
+    uri = f"{path.absolute().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
         db.row_factory = sqlite3.Row
         runs: list[dict[str, Any]] = []
         for run in db.execute("SELECT * FROM runs ORDER BY run_id").fetchall():
@@ -173,7 +174,7 @@ function renderFilters() {{
 }}
 function selected() {{ return DATA.runs.find(r=>r.run_id===Number($('run').value)) || filteredRuns()[0]; }}
 function renderCards(runs) {{
-  const sum=(key)=>runs.reduce((n,r)=>n+(r.current[key]||0),0); const cards=[['Запусков',runs.length],['Снимков',sum('ticks')||runs.reduce((n,r)=>n+r.ticks.length,0)],['Событий',runs.reduce((n,r)=>n+r.events.reduce((a,e)=>a+e.count,0),0)],['Заявок',sum('generated')],['Завершено',sum('completed')],['Отказано',sum('rejected')]];
+  const sum=(key)=>runs.reduce((n,r)=>n+(r.current[key]||0),0); const cards=[['Запусков',runs.length],['Снимков',runs.reduce((n,r)=>n+r.ticks.length,0)],['Событий',runs.reduce((n,r)=>n+r.events.reduce((a,e)=>a+e.count,0),0)],['Заявок',sum('generated')],['Завершено',sum('completed')],['Отказано',sum('rejected')]];
   $('cards').innerHTML=cards.map(([name,val])=>`<div class="card"><b>${{val}}</b><span>${{name}}</span></div>`).join('');
 }}
 function renderComparison(runs) {{

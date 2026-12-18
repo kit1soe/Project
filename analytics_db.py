@@ -1,8 +1,8 @@
 """Persistent SQLite analytics for NS ADC simulation runs.
 
-The recorder keeps the complete in-memory snapshots instead of reducing a run
-to a few counters.  This makes the database useful for later experiments,
-branch comparison, failure analysis and plotting without rerunning a scenario.
+Manual runs store per-snapshot request and neuron data alongside run events.
+Compact study runs store sampled tick counters, final neuron states, events
+and aggregate metrics.
 """
 
 from __future__ import annotations
@@ -12,10 +12,13 @@ import csv
 import json
 import re
 import sqlite3
+from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
+from itertools import accumulate
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Optional
 
 
@@ -61,6 +64,15 @@ CREATE TABLE IF NOT EXISTS experiments (
     name_file_log TEXT
 );
 
+CREATE TABLE IF NOT EXISTS study_runs (
+    run_id INTEGER PRIMARY KEY REFERENCES runs(run_id) ON DELETE CASCADE,
+    case_id TEXT NOT NULL,
+    repetition INTEGER NOT NULL,
+    config_json TEXT NOT NULL,
+    summary_json TEXT NOT NULL,
+    UNIQUE (case_id, repetition)
+);
+
 CREATE TABLE IF NOT EXISTS ticks (
     run_id INTEGER NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
     history_index INTEGER NOT NULL,
@@ -99,6 +111,7 @@ CREATE TABLE IF NOT EXISTS requests (
     origin_row INTEGER,
     origin_col INTEGER,
     path_json TEXT,
+    transit_path_json TEXT DEFAULT '[]',
     color TEXT,
     rejection_reason TEXT,
     PRIMARY KEY (run_id, history_index, request_id)
@@ -118,6 +131,7 @@ CREATE TABLE IF NOT EXISTS neuron_states (
     remaining_time INTEGER,
     q_stage INTEGER,
     request_id INTEGER,
+    transit_request_id INTEGER,
     processed_requests_count INTEGER,
     unprocessed_requests_count INTEGER,
     trail_request_id INTEGER,
@@ -311,6 +325,8 @@ def _migrate_columns(connection: sqlite3.Connection) -> None:
     request_columns = {
         row[1] for row in connection.execute("PRAGMA table_info(requests)").fetchall()
     }
+    if "transit_path_json" not in request_columns:
+        connection.execute("ALTER TABLE requests ADD COLUMN transit_path_json TEXT DEFAULT '[]'")
     if "status_code" not in request_columns:
         connection.execute("ALTER TABLE requests ADD COLUMN status_code TEXT")
         connection.execute(
@@ -328,6 +344,8 @@ def _migrate_columns(connection: sqlite3.Connection) -> None:
     }
     if "input_stream_enabled" not in neuron_columns:
         connection.execute("ALTER TABLE neuron_states ADD COLUMN input_stream_enabled INTEGER DEFAULT 1")
+    if "transit_request_id" not in neuron_columns:
+        connection.execute("ALTER TABLE neuron_states ADD COLUMN transit_request_id INTEGER")
 
 
 class AnalyticsRecorder:
@@ -499,7 +517,7 @@ class AnalyticsRecorder:
         """Remove recorded data while keeping the schema."""
         with self.db:
             for table in (
-                "experiments", "run_metrics", "request_metrics", "fault_events", "actions",
+                "study_runs", "experiments", "run_metrics", "request_metrics", "fault_events", "actions",
                 "topology_edges", "topology_nodes", "neuron_states", "requests", "events", "ticks", "runs",
             ):
                 self.db.execute(f"DELETE FROM {table}")
@@ -510,6 +528,63 @@ class AnalyticsRecorder:
         self._draft_metadata = dict(metadata)
         self._draft_actions.clear()
         self._last_snapshot = None
+
+    def save_study_run(self, case_id: str, repetition: int, config: dict, arch: Any,
+                       stats: dict, samples: list[tuple]) -> int:
+        """Один завершённый повтор целиком или ни одной строки."""
+        if not arch.is_finished() or arch.total_generated != arch.completed_count + arch.rejected_count:
+            raise ValueError("Нельзя записать незаконченный повтор как завершённый")
+        previous = self.run_id, self._run_topology
+        topology = _plain(arch.get_topology_info())
+        total, tick = arch.total_generated, arch.current_tick
+        name = f"{config['factor']} · {case_id[:8]} · повтор {repetition}"
+        try:
+            with self.db:
+                self.run_id = self._insert_run(arch, topology, topology["type"], {"experiment_name": name})
+                self._run_topology = topology
+                self.db.execute("INSERT INTO study_runs VALUES(?,?,?,?,?)",
+                                (self.run_id, case_id, repetition, _json(config), _json(stats)))
+                self._write_topology(topology)
+                self.db.executemany(
+                    """INSERT INTO ticks(run_id,history_index,tick,is_current,active_count,completed_count,
+                       rejected_count,total_generated,next_input_idx,snapshot_json) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                    ((self.run_id, t, t, int(t == tick), n - done - lost, done, lost, n, n, _json({"faulty": faulty}))
+                     for t, n, done, lost, faulty in samples),
+                )
+                self._write_neurons(arch, tick, tick)
+                for event in arch.logs:
+                    self._write_events(SimpleNamespace(new_logs=[event]), event["tick"], event["tick"])
+                self._refresh_experiment(arch, arch, None)
+                durations = stats["durations"]
+                ordered = sorted(durations)
+                cumulative = list(accumulate(durations[t] for t in ordered))
+
+                def percentile(fraction):
+                    # Линейная интерполяция, как в _percentile, по частотам длительностей.
+                    position = (total - 1) * fraction
+                    low = ordered[bisect_right(cumulative, int(position))]
+                    high = ordered[bisect_right(cumulative, min(int(position) + 1, total - 1))]
+                    return round(low + (high - low) * (position % 1), 3)
+
+                self.db.execute(
+                    """INSERT INTO run_metrics(run_id,history_index,measured_tick,total_generated,completed,
+                       rejected,active_peak,total_ticks,event_count,fault_event_count,unique_faulty_neurons,
+                       planned_faults,applied_faults,success_rate,completed_with_faults,mean_duration_ticks,p50_duration_ticks,
+                       p95_duration_ticks,mean_path_length,mean_reroute_count,throughput_per_tick,updated_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (self.run_id, tick, tick, total, arch.completed_count, arch.rejected_count, stats["active_peak"],
+                     tick, len(arch.logs), sum(e["type"] == "FAULT" for e in arch.logs), samples[-1][-1],
+                     stats["initial_count"], samples[-1][-1], 100 * arch.completed_count / total,
+                     stats["completed_with_faults"],
+                     sum(t*n for t, n in durations.items()) / total, percentile(.5), percentile(.95),
+                     stats["path_length"] / total, stats["reroutes"] / total, arch.completed_count / tick, _now()),
+                )
+                self.db.execute("UPDATE runs SET finished_at=? WHERE run_id=?", (_now(), self.run_id))
+        except Exception:
+            self.run_id, self._run_topology = previous
+            raise
+        self._last_snapshot = None
+        return self.run_id
 
     def start_run(
         self,
@@ -547,6 +622,10 @@ class AnalyticsRecorder:
     def _insert_run(
         self, architecture: Any, topology: dict[str, Any], architecture_name: str, metadata: dict[str, Any],
     ) -> int:
+        process = getattr(architecture, "tick_faults", None)
+        if process:
+            metadata = dict(metadata, failure_mode="per_tick", failure_probability=process.probability,
+                            failure_seed=process.seed, failure_target_count=process.sample_size or 0)
         periodic_arrivals = (
             getattr(architecture, "arrival_mode", "deterministic") == "deterministic"
             and getattr(architecture, "generation_ticks", None) is None
@@ -704,6 +783,17 @@ class AnalyticsRecorder:
             return
         snapshot_data = _plain(snapshot)
         current_tick = int(getattr(snapshot, "tick", getattr(architecture, "current_tick", 0)))
+        process = snapshot.tick_faults
+        if process:
+            self.db.execute(
+                "UPDATE runs SET failure_mode='per_tick',failure_probability=?,failure_seed=?,failure_target_count=? WHERE run_id=?",
+                (process.probability, process.seed, process.sample_size or 0, self.run_id),
+            )
+        elif self._last_snapshot is not None and self._last_snapshot.tick_faults:
+            self.db.execute(
+                "UPDATE runs SET failure_mode='none',failure_probability=NULL,failure_seed=NULL,failure_target_count=0 WHERE run_id=?",
+                (self.run_id,),
+            )
 
         last_index = self.db.execute(
             "SELECT MAX(history_index) FROM ticks WHERE run_id=?", (self.run_id,),
@@ -754,8 +844,8 @@ class AnalyticsRecorder:
                 INSERT OR REPLACE INTO requests(
                     run_id,history_index,request_id,created_tick,completed_tick,status,status_code,
                     q_required,q_remaining,service_time,remaining_service_time,origin_row,origin_col,
-                    path_json,color,rejection_reason
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    path_json,transit_path_json,color,rejection_reason
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     self.run_id,
@@ -772,46 +862,13 @@ class AnalyticsRecorder:
                     origin_row,
                     origin_col,
                     _json(getattr(request, "path", [])),
+                    _json(getattr(request, "transit_path", [])),
                     request_data.get("color"),
                     request_data.get("rejection_reason"),
                 ),
             )
 
-        for neuron in getattr(architecture, "all_neurons", lambda: [])():
-            address = getattr(neuron, "address", (None, None))
-            row, col = _address(address)
-            if row is None or col is None:
-                continue
-            state = getattr(neuron, "state", None)
-            current_request = getattr(neuron, "current_request", None)
-            self.db.execute(
-                """
-                INSERT OR REPLACE INTO neuron_states(
-                    run_id,history_index,tick,row,col,state,state_code,is_operational,pending_fault,input_stream_enabled,
-                    remaining_time,q_stage,request_id,processed_requests_count,
-                    unprocessed_requests_count,trail_request_id,has_computed
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                """,
-                (
-                    self.run_id,
-                    history_index,
-                    current_tick,
-                    row,
-                    col,
-                    getattr(state, "value", str(state) if state is not None else None),
-                    getattr(state, "name", None),
-                    int(bool(getattr(neuron, "is_operational", True))),
-                    int(bool(getattr(neuron, "pending_fault", False))),
-                    int(bool(getattr(neuron, "input_stream_enabled", True))),
-                    getattr(neuron, "remaining_time", 0),
-                    getattr(neuron, "q_stage", 0),
-                    getattr(current_request, "id", None),
-                    getattr(neuron, "processed_requests_count", 0),
-                    getattr(neuron, "unprocessed_requests_count", 0),
-                    getattr(neuron, "trail_request_id", None),
-                    int(bool(getattr(neuron, "has_computed", False))),
-                ),
-            )
+        self._write_neurons(architecture, history_index, current_tick)
 
         faults = self._fault_events(self.run_id, history_index)
         self._refresh_request_metrics(snapshot, history_index, architecture, faults)
@@ -830,6 +887,44 @@ class AnalyticsRecorder:
         self._refresh_experiment(architecture, snapshot, log_name)
         self.db.execute("UPDATE runs SET finished_at=? WHERE run_id=?", (_now() if finished else None, self.run_id))
         return snapshot
+
+    def _write_neurons(self, architecture, history_index, current_tick) -> None:
+        for neuron in getattr(architecture, "all_neurons", lambda: [])():
+            address = getattr(neuron, "address", (None, None))
+            row, col = _address(address)
+            if row is None or col is None:
+                continue
+            state = getattr(neuron, "state", None)
+            current_request = getattr(neuron, "current_request", None)
+            self.db.execute(
+                """
+                INSERT OR REPLACE INTO neuron_states(
+                    run_id,history_index,tick,row,col,state,state_code,is_operational,pending_fault,input_stream_enabled,
+                    remaining_time,q_stage,request_id,transit_request_id,processed_requests_count,
+                    unprocessed_requests_count,trail_request_id,has_computed
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    self.run_id,
+                    history_index,
+                    current_tick,
+                    row,
+                    col,
+                    getattr(state, "value", str(state) if state is not None else None),
+                    getattr(state, "name", None),
+                    int(bool(getattr(neuron, "is_operational", True))),
+                    int(bool(getattr(neuron, "pending_fault", False))),
+                    int(bool(getattr(neuron, "input_stream_enabled", True))),
+                    getattr(neuron, "remaining_time", 0),
+                    getattr(neuron, "q_stage", 0),
+                    getattr(current_request, "id", None),
+                    getattr(getattr(neuron, "transit_request", None), "id", None),
+                    getattr(neuron, "processed_requests_count", 0),
+                    getattr(neuron, "unprocessed_requests_count", 0),
+                    getattr(neuron, "trail_request_id", None),
+                    int(bool(getattr(neuron, "has_computed", False))),
+                ),
+            )
 
     def _write_events(self, snapshot: Any, history_index: int, current_tick: int) -> None:
         for event in getattr(snapshot, "new_logs", []) or []:
@@ -1044,7 +1139,7 @@ class AnalyticsRecorder:
                 self.db.execute("SELECT COUNT(*) FROM events WHERE run_id=?", (self.run_id,)).fetchone()[0],
                 len(faults),
                 faulty_now,
-                int(run["failure_target_count"] or 0) if run else 0,
+                int(run["failure_target_count"] or 0) if run and not snapshot.tick_faults else 0,
                 sum(fault["activated"] for fault in faults),
                 round(completed * 100.0 / total_generated, 3) if total_generated else 0.0,
                 completed_with_faults,
@@ -1083,12 +1178,16 @@ class AnalyticsRecorder:
             (run_id, self._current_history_index(run_id)),
         ).fetchone()
         metric = self.db.execute("SELECT * FROM run_metrics WHERE run_id=?", (run_id,)).fetchone()
+        study = self.db.execute("SELECT 1 FROM study_runs WHERE run_id=?", (run_id,)).fetchone()
+        if study:
+            counts = dict(requests=metric["total_generated"], completed=metric["completed"], rejected=metric["rejected"])
         return {
             "run_id": run_id,
             "architecture": run["architecture"],
             "created_at": run["created_at"],
             "finished_at": run["finished_at"],
-            "ticks": self.db.execute("SELECT COUNT(*) FROM ticks WHERE run_id=?", (run_id,)).fetchone()[0],
+            "ticks": metric["measured_tick"] if study else self.db.execute(
+                "SELECT COUNT(*) FROM ticks WHERE run_id=?", (run_id,)).fetchone()[0],
             "events": self.db.execute("SELECT COUNT(*) FROM events WHERE run_id=?", (run_id,)).fetchone()[0],
             "neurons": self.db.execute("SELECT COUNT(DISTINCT row || ':' || col) FROM neuron_states WHERE run_id=?", (run_id,)).fetchone()[0],
             "requests": counts["requests"] or 0,
@@ -1157,6 +1256,11 @@ class AnalyticsRecorder:
         run_id = run_id or self.run_id
         if run_id is None:
             return []
+        study = self.db.execute(
+            "SELECT completed,rejected FROM study_runs JOIN run_metrics USING(run_id) WHERE run_id=?", (run_id,)
+        ).fetchone()
+        if study:
+            return [("COMPLETED", study["completed"]), ("REJECTED", study["rejected"])]
         current_idx = self._current_history_index(run_id)
         if current_idx is None:
             return []
@@ -1177,7 +1281,7 @@ class AnalyticsRecorder:
         rows = self.db.execute(
             """
             SELECT row,col,state,state_code,is_operational,pending_fault,input_stream_enabled,processed_requests_count,
-                   unprocessed_requests_count,request_id
+                   unprocessed_requests_count,request_id,transit_request_id
             FROM neuron_states WHERE run_id=? AND history_index=? ORDER BY row,col
             """,
             (run_id, current_idx),

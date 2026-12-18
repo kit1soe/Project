@@ -230,6 +230,8 @@ class TestSimulation(unittest.TestCase):
                 "    generation_start_tick INTEGER DEFAULT 1,\n",
                 "    generation_period INTEGER DEFAULT 2,\n",
                 "    input_stream_enabled INTEGER DEFAULT 1,\n",
+                "    transit_request_id INTEGER,\n",
+                "    transit_path_json TEXT DEFAULT '[]',\n",
             ):
                 legacy_schema = legacy_schema.replace(line, "")
             with closing(sqlite3.connect(path)) as db:
@@ -250,6 +252,8 @@ class TestSimulation(unittest.TestCase):
                 self.assertIn("generation_start_tick", run_columns)
                 self.assertIn("generation_period", run_columns)
                 self.assertIn("input_stream_enabled", neuron_columns)
+                self.assertIn("transit_request_id", neuron_columns)
+                self.assertEqual(recorder.db.execute("SELECT transit_path_json FROM requests").fetchone()[0], "[]")
                 self.assertEqual(recorder.db.execute("SELECT status_code FROM requests").fetchone()[0], "REJECTED")
                 summary = recorder.get_run_summary(42)
                 self.assertEqual((summary["generation_start_tick"], summary["generation_period"]), (1, 2))
@@ -270,18 +274,18 @@ class TestSimulation(unittest.TestCase):
                 self.assertEqual(win.arch.rows, 16)
                 self.assertTrue(win.arch.random_q_enabled)
                 self.assertEqual(win.arch.random_q_max, 16)
-                role = "Выход" if key == "matrix16" else "Узел"
                 for col, last in enumerate(win.arch.neurons[-1]):
                     label = win.canvas.buttons[last.address].text().splitlines()
-                    self.assertEqual(last.is_output, key == "matrix16")
-                    self.assertEqual(label[:2], [f"{role} №{col + 1}", f"[15, {col}]"])
+                    self.assertTrue(last.is_output)
+                    self.assertEqual(last.output_protected, key == "matrix16")
+                    self.assertEqual(label[:2], [f"Выход №{col + 1}", f"[15, {col}]"])
             from editors import ShapeSettings
             with patch("gui.edit_shape", return_value=ShapeSettings(21, 10, 2, max_width=15, mirrored=True)):
                 win._edit_shape()
             self.assertEqual(win.arch.rows, 21)
             self.assertEqual(win.arch.widths[:4], [10, 12, 14, 15])
             self.assertEqual(win.arch.widths, win.arch.widths[::-1])
-            self.assertIn("Узел №10\n[20, 9]", win.canvas.buttons[20, 9].text())
+            self.assertIn("Выход №10\n[20, 9]", win.canvas.buttons[20, 9].text())
             with patch("gui.edit_shape", return_value=ShapeSettings(6, 6, mirrored=True)):
                 win._edit_shape()
             self.assertEqual(win.arch.widths, [6, 7, 8, 8, 7, 6])
@@ -745,6 +749,150 @@ with gui_window(Path(sys.argv[1])) as win:
             win.btn_next.click()
             self.assertTrue(win.combo_mode.currentData())
 
+    def test_transit_counts_only_four_computations_in_six_layers(self):
+        for architecture in (PyramidalArchitecture, RhomboidArchitecture):
+            with self.subTest(topology=architecture.__name__):
+                arch = architecture(widths=[2] * 6, q_required=4, total_initial_requests=2, transit_enabled=True)
+                arch.toggle_neuron_fault(1, 1)
+                arch.fast_forward_to_end(3)
+                first, second = arch.all_requests
+                self.assertEqual(second.path, [(0, 1), (1, 0), (2, 0)])
+                self.assertEqual(second.transit_path, [(1, 0), (2, 0)])
+                self.assertEqual((first.q_remaining, second.q_remaining), (1, 3))
+                arch.fast_forward_to_end(3)
+                for request in arch.all_requests:
+                    self.assertEqual(request.output_neuron, request.path[5])
+                    self.assertEqual(request.q_remaining, 0)
+                    stages = [arch.get_neuron(address).q_stage for address in request.path
+                              if address not in request.transit_path]
+                    self.assertEqual(stages, [1, 2, 3, 4])
+                arch.fast_forward_to_end()
+                self.assertEqual((arch.current_tick, arch.completed_count), (16, 2))
+                self.assertEqual(sum(node.processed_requests_count for node in arch.all_neurons()), 8)
+                self.assertTrue(all(node.current_request is None and node.transit_request is None
+                                    for node in arch.all_neurons()))
+
+    def test_matrix_prefers_first_link_only_when_precision_still_fits(self):
+        for enabled, precision, expected_col in ((False, 4, 2), (True, 4, 0), (True, 12, 2)):
+            with self.subTest(transit=enabled, precision=precision):
+                arch = Matrix16Architecture(rows=12, q_required=precision, total_initial_requests=2,
+                                            transit_enabled=enabled)
+                arch.toggle_neuron_fault(1, 1)
+                arch.fast_forward_to_end(2)
+                first, second = arch.all_requests
+                self.assertEqual(second.path[1], (1, expected_col))
+                self.assertIs(arch.get_neuron((1, 0)).current_request, first)
+                self.assertEqual(second.transit_path, [(1, 0)] if expected_col == 0 else [])
+                arch.fast_forward_to_end()
+                self.assertEqual(arch.completed_count, 2)
+
+    def test_paired_transit_experiment_distinguishes_all_three_policies(self):
+        from scripts.compare_transit import compare_wave
+
+        faults = [(1, 0), (1, 7)]
+        self.assertEqual(compare_wave(12, [4] * 8, faults),
+                         {"default": 2, "compute_first": 1, "first_link": 0})
+        self.assertEqual(compare_wave(12, [12] * 8, faults),
+                         {"default": 2, "compute_first": 2, "first_link": 2})
+
+    def test_transit_capacity_and_reversed_roles_on_next_layer(self):
+        arch = PyramidalArchitecture(widths=[3, 1, 3, 3], q_required=2, total_initial_requests=3,
+                                     transit_enabled=True)
+        arch.fast_forward_to_end(3)
+        first, second, third = arch.all_requests
+        self.assertEqual(third.status, RequestStatus.REJECTED)
+        self.assertEqual(third.path, [(0, 2)])
+        for address, owner, transit in (((1, 0), first, second), ((2, 1), second, first)):
+            node = arch.get_neuron(address)
+            self.assertIs(node.current_request, owner)
+            self.assertIs(node.transit_request, transit)
+            self.assertFalse(node.can_transmit())
+        arch.fast_forward_to_end()
+        self.assertEqual(arch.completed_count, 2)
+
+    def test_transit_rewind_and_fault_wait_for_both_channels(self):
+        arch = RhomboidArchitecture(widths=[2] * 6, input_precisions=[2, 4], total_initial_requests=2,
+                                    transit_enabled=True)
+        arch.toggle_neuron_fault(1, 1)
+        arch.fast_forward_to_end()
+        arch.go_to_history_tick(2)
+        shared = arch.get_neuron((1, 0))
+        first, second = arch.all_requests
+        self.assertIs(shared.current_request, first)
+        self.assertIs(shared.transit_request, second)
+        arch.toggle_neuron_fault(1, 0)
+        arch.fast_forward_to_end(10)
+        self.assertEqual(first.status, RequestStatus.COMPLETED)
+        self.assertIsNone(shared.current_request)
+        self.assertIs(shared.transit_request, second)
+        self.assertTrue(shared.pending_fault)
+        self.assertFalse(shared.can_accept())
+        self.assertEqual(shared.state, NeuronState.BUSY)
+        arch.fast_forward_to_end()
+        self.assertEqual(second.status, RequestStatus.COMPLETED)
+        self.assertEqual(shared.state, NeuronState.FAULTY)
+        self.assertIsNone(shared.transit_request)
+        self.assertEqual(shared.processed_requests_count, 1)
+        self.assertEqual([event["tick"] for event in arch.logs if event["type"] == "FAULT"], [0, 2, 16])
+
+    def test_aborted_transit_does_not_release_or_charge_the_computing_request(self):
+        arch = RhomboidArchitecture(widths=[2, 1, 1, 2], q_required=3, total_initial_requests=2,
+                                    transit_enabled=True)
+        arch.fast_forward_to_end(3)
+        first, second = arch.all_requests
+        shared = arch.get_neuron((1, 0))
+        self.assertEqual(second.status, RequestStatus.REJECTED)
+        self.assertIsNone(shared.transit_request)
+        self.assertIs(shared.current_request, first)
+        self.assertEqual(shared.unprocessed_requests_count, 0)
+        arch.fast_forward_to_end()
+        self.assertEqual(first.status, RequestStatus.COMPLETED)
+
+    def test_transit_cannot_share_last_layer_or_extend_lifetime(self):
+        for precisions, waited in (([1, 3], 0), ([3, 1], 5)):
+            arch = PyramidalArchitecture(widths=[2, 2, 1], input_precisions=precisions,
+                                         total_initial_requests=2, transit_enabled=True)
+            arch.fast_forward_to_end()
+            first, second = arch.all_requests
+            self.assertEqual(first.status, RequestStatus.COMPLETED)
+            self.assertEqual(second.status, RequestStatus.REJECTED)
+            self.assertIsNone(second.output_neuron)
+            self.assertEqual(second.waiting_ticks, waited)
+            self.assertTrue(all(node.state == NeuronState.FREE for node in arch.all_neurons()))
+
+    def test_transit_switch_display_and_archive_keep_both_request_ids(self):
+        with gui_window() as win:
+            self.assertFalse(win.arch.transit_enabled)
+            win.combo_method.setCurrentIndex(win.combo_method.findData(True))
+            for key in ("pyramid", "rhombus", "matrix16"):
+                win.combo_topo.setCurrentIndex(win.combo_topo.findData(key))
+                self.assertTrue(win.arch.transit_enabled)
+            win.spin_n.setValue(2)
+            win.arch.set_random_q(False)
+            win.canvas.buttons[1, 1].click()
+            win.btn_next.click()
+            self.assertFalse(win.combo_method.isEnabled())
+            win.btn_end.click()
+            win.timeline_slider.setValue(2)
+            button = win.canvas.buttons[1, 0]
+            self.assertIn("#1", button.text())
+            self.assertIn("Транзит: #2", button.toolTip())
+            self.assertIn("TRANSIT", win.log_view.toPlainText())
+            db = win.analytics.db
+            shared = db.execute("SELECT request_id, transit_request_id FROM neuron_states "
+                                "WHERE tick=2 AND row=1 AND col=0").fetchone()
+            self.assertEqual(tuple(shared), (1, 2))
+            path = db.execute("SELECT transit_path_json FROM requests WHERE history_index=2 AND request_id=2").fetchone()
+            self.assertEqual(json.loads(path[0]), [[1, 0]])
+            win.ctrl.reset()
+            self.assertTrue(win.combo_method.isEnabled())
+            win.combo_method.setCurrentIndex(win.combo_method.findData(False))
+            self.assertFalse(win.arch.transit_enabled)
+            win.btn_end.click()
+            win.analytics_panel.refresh()
+            self.assertEqual([row["method"] for row in win.analytics_panel.records], ["Обычный", "Транзит"])
+            self.assertFalse(win.analytics_panel.chart.grab().isNull())
+
     def test_matrix16_holds_full_path_until_timed_release(self):
         for q, exit_col, exit_stage in ((2, 7, 0), (16, 0, 16)):
             with self.subTest(q=q):
@@ -773,6 +921,251 @@ with gui_window(Path(sys.argv[1])) as win:
                 self.assertTrue(all(node.current_request is None and node.trail_request_id is None for node in route))
                 arch.step_backward()
                 self.assertEqual(output.current_request.output_neuron, address)
+
+    def test_gui_fault_limit_tracks_available_nodes_and_mode(self):
+        from editors import ShapeSettings
+
+        with gui_window() as win:
+            self.assertEqual(win.spin_faults.maximum(), 112)
+            win.chk_fault_count.setChecked(True)
+            win.btn_all_faults.click()
+            self.assertFalse(win.chk_fault_count.isChecked())
+            self.assertEqual(win.spin_faults.value(), 112)
+            win.spin_fault_probability.setValue(0)
+            win.btn_random_faults.click()
+            self.assertEqual(win.spin_faults.maximum(), 112)
+            win.spin_fault_probability.setValue(1)
+            win.combo_fault_mode.setCurrentIndex(win.combo_fault_mode.findData("scheduled"))
+            win.spin_faults.setValue(3)
+            win.btn_random_faults.click()
+            self.assertEqual(win.spin_faults.maximum(), 109)
+            win.combo_fault_mode.setCurrentIndex(win.combo_fault_mode.findData("immediate"))
+            self.assertEqual(win.spin_faults.maximum(), 112)
+            win.btn_all_faults.click()
+            win.btn_random_faults.click()
+            self.assertEqual(win.ctrl.get_kpi()["faults_count"], 112)
+            self.assertEqual(win.spin_faults.maximum(), 0)
+            self.assertFalse(win.btn_random_faults.isEnabled())
+            win.btn_reset.click()
+            self.assertTrue(win.btn_random_faults.isEnabled())
+            self.assertEqual(win.spin_faults.maximum(), 112)
+            with patch("gui.edit_shape", return_value=ShapeSettings(layers=12)):
+                win._edit_shape()
+            self.assertEqual(win.spin_faults.maximum(), 80)
+            for key in ("pyramid", "rhombus"):
+                win.combo_topo.setCurrentIndex(win.combo_topo.findData(key))
+                self.assertEqual(win.spin_faults.maximum(), sum(win.arch.widths[1:]))
+
+    def test_tick_faults_before_input_protection_replay_and_busy_deferral(self):
+        arch = Matrix16Architecture(total_initial_requests=1)
+        arch.set_tick_faults(1, seed=7)
+        arch.step_forward()
+        self.assertEqual(len(arch.tick_faults.triggered), 112)
+        self.assertTrue(all(n.is_operational for n in arch.neurons[0] + arch.neurons[-1]))
+        arch.step_backward()
+        self.assertEqual(arch.fault_candidate_count(), 112)
+        arch.set_return_to_origin(True)
+        arch.step_forward()
+        self.assertEqual(len(arch.tick_faults.triggered), 112)
+        arch.toggle_neuron_fault(3, 0)
+        arch.step_forward()
+        self.assertFalse(arch.neurons[3][0].is_operational)
+
+        arch = Matrix16Architecture(total_initial_requests=1)
+        arch.fast_forward_to_end(max_ticks=arch.rows)
+        arch.set_tick_faults(1, seed=7)
+        arch.step_forward()
+        busy = arch.neurons[1][0]
+        self.assertTrue(busy.pending_fault and busy.is_operational)
+        self.assertEqual(arch.fault_candidate_count(), 0)
+        arch.fast_forward_to_end()
+        self.assertFalse(busy.is_operational)
+
+    def test_tick_faults_use_independent_geometric_delays_or_new_samples(self):
+        arch = Matrix16Architecture(total_initial_requests=1)
+        arch.set_periodic_generation(10, 4)
+        with patch("models.random.Random.random", side_effect=[0.1, 0.6, 0.8] + [0.999]*109):
+            arch.set_tick_faults(.5, seed=3)
+        for expected in [1, 2, 3]:
+            arch.step_forward()
+            self.assertEqual(len(arch.tick_faults.triggered), expected)
+        self.assertEqual(arch.total_generated, 0)
+        arch.set_tick_faults(1, seed=3, sample_size=5)
+        arch.step_forward()
+        arch.step_forward()
+        self.assertEqual(len({(r, c) for t, r, c in arch.tick_faults.triggered}), 10)
+        arch.set_tick_faults(None)
+        arch.step_forward()
+        self.assertEqual(arch.fault_candidate_count(), 99)
+
+    def test_tick_probability_and_disabled_flows_stay_separate_in_sqlite(self):
+        with gui_window() as win:
+            win.canvas.buttons[0, 0].click()
+            win.canvas.buttons[0, 2].click()
+            win.include_disabled.setChecked(True)
+            win.spin_fault_seed.setValue(42)
+            self.assertEqual(win.spin_faults.minimum(), 2)
+            win.spin_faults.setValue(10)
+            win.btn_random_faults.click()
+            self.assertEqual(win.ctrl.get_kpi()["faults_count"], 8)
+            win.tick_probability.setValue(1e-7)
+            win.apply_tick_faults.click()
+            win.btn_next.click()
+            summary = win.analytics.get_run_summary()
+            self.assertEqual((summary["failure_mode"], summary["failure_probability"]), ("per_tick", 1e-7))
+            self.assertEqual(win.arch.fault_candidate_count(), 104)
+            win.stop_tick_faults.click()
+            self.assertIsNone(win.arch.tick_faults)
+
+    def test_shaped_return_uses_physical_column_and_outputs_can_fail(self):
+        for cls in (PyramidalArchitecture, RhomboidArchitecture):
+            arch = cls(widths=[4, 6, 8, 6, 4], return_to_origin=True, total_initial_requests=1)
+            arch.toggle_neuron_fault(1, 1)
+            arch.fast_forward_to_end(max_ticks=3)
+            self.assertEqual(arch.all_requests[0].path, [(0, 0), (1, 0), (2, 2)])
+            self.assertTrue(arch.get_neuron((4, 0)).is_output)
+            self.assertTrue(arch.toggle_neuron_fault(4, 0))
+
+    def test_study_plan_deduplicates_geometry_without_running_cases(self):
+        from batch_experiments import study_plan
+        pilots = study_plan(calibration=True)
+        self.assertEqual(len(pilots), 3 * 5 * 4)
+        self.assertEqual({c.probability for c in pilots}, {1e-5, 1e-6, 1e-7, 1e-8})
+        self.assertEqual(study_plan(calibration=True, probability=1e-5), [c for c in pilots if c.probability == 1e-5])
+        self.assertTrue(all(c.initial == (0, 0) and not c.disabled and c.links == 3 for c in pilots))
+        cases = study_plan(calibration=False, probability=1e-7)
+        self.assertEqual(len(cases), len({c.key for c in cases}))
+        for shape in ("pyramid", "rhombus"):
+            self.assertEqual({c.inputs for c in cases if c.topology == shape}, set(range(4, 9)))
+        self.assertEqual({c.disabled for c in cases if c.topology == "matrix16"},
+                         {(), (1,), (1, 3), (1, 3, 5), (1, 3, 5, 7)})
+        for case in cases:
+            self.assertIn(case.layers, range(12, 17))
+            self.assertLessEqual(max(case.widths), 8)
+            if case.topology == "rhombus":
+                self.assertEqual(case.widths[0], case.widths[-1])
+                if case.turn:
+                    self.assertLess(case.widths[case.turn-1], case.widths[case.turn-2])
+                else:
+                    self.assertEqual(case.widths, case.widths[::-1])
+
+    def test_series_statistics_use_only_finished_repetitions_of_one_configuration(self):
+        from experiment_archive import series_statistics
+        records = [dict(case_id="a", finished=True, rejection_rate=i / 100) for i in range(8)]
+        records.append(dict(case_id="a", finished=False, rejection_rate=1.0))
+        records.append(dict(case_id="b", finished=True, rejection_rate=0.5))
+        first, second = series_statistics(records)
+        self.assertEqual(first[:2], ("a", 8))
+        self.assertAlmostEqual(first[2], .035)
+        self.assertLess(first[6], first[2])
+        self.assertGreater(first[7], first[2])
+        self.assertEqual(second, ("b", 1, .5, .5, .5, None, None, None))
+
+    def test_survival_counts_only_unprotected_neurons(self):
+        from experiment_archive import survival_metrics
+
+        matrix = survival_metrics([8] * 16, 56, protect_outputs=True)
+        self.assertEqual((matrix["vulnerable"], matrix["survived"]), (112, 56))
+        self.assertEqual(matrix["survival_rate"], 0.5)
+        self.assertEqual(matrix["total_survival_rate"], 72 / 128)
+        shaped = survival_metrics([4, 6, 8, 6, 4], 12, protect_outputs=False)
+        self.assertEqual(shaped["survival_rate"], 0.5)
+        self.assertIsNone(survival_metrics([8, 8], 0, protect_outputs=True)["survival_rate"])
+        self.assertIsNone(survival_metrics([8] * 16, None, protect_outputs=True)["survival_rate"])
+
+    def test_calibration_archive_compares_completed_repeats_and_exports_target(self):
+        from archive_view import SURVIVAL_METRIC
+        from experiment_archive import CALIBRATION, write_excel
+        from openpyxl import load_workbook
+
+        # Синтетические итоги для проверки архива без запуска серий.
+        with TemporaryDirectory() as tmp, gui_window() as win:
+            db = win.analytics.db
+            config = json.dumps(dict(factor=CALIBRATION, per_input=100_000))
+            for p, failures in [(1e-5, [112] * 8), (1e-7, [54, 56] * 4), (1e-8, [56])]:
+                for i, count in enumerate(failures, 1):
+                    run = db.execute(
+                        """INSERT INTO runs(created_at,finished_at,architecture,topology_json,failure_mode,failure_probability)
+                           VALUES('2026','2026','matrix16','{"type":"matrix16","rows":16,"cols":8}','per_tick',?)""",
+                        (p,),
+                    ).lastrowid
+                    db.execute("INSERT INTO run_metrics(run_id,total_generated,completed,unique_faulty_neurons,updated_at) "
+                               "VALUES(?,1,1,?,'2026')", (run, count))
+                    db.execute("INSERT INTO study_runs VALUES(?,?,?,?,?)",
+                               (run, str(p), i, config, '{"inputs":[],"outputs":[]}'))
+            panel = win.analytics_panel
+            panel.refresh()
+            panel.tree.setCurrentItem(panel.tree.topLevelItem(0).child(0).child(4).child(0))
+            self.assertEqual(panel.chart.metric_index, SURVIVAL_METRIC)
+            self.assertEqual(panel.chart.axis, "tick_probability")
+            self.assertIn("1e-07", panel.status.text())
+            self.assertFalse(panel.chart.grab().isNull())
+            path = Path(tmp) / "summary.xlsx"
+            write_excel(path, panel.selection, db)
+            book = load_workbook(path)
+            try:
+                sheet = book[CALIBRATION]
+                self.assertEqual(sheet.max_row, 4)
+                self.assertEqual((sheet["D2"].value, sheet["E2"].value, sheet["G2"].value), (1e-7, 8, .5))
+                self.assertAlmostEqual(sheet["F2"].value, 57 / 112)
+                self.assertAlmostEqual(sheet["H2"].value, 100 / 112)
+                self.assertEqual(sheet["E4"].value, 1)
+            finally:
+                book.close()
+            panel.tree.setCurrentItem(panel.tree.topLevelItem(0))
+            self.assertEqual((panel.chart.metric_index, panel.chart.axis), (0, "faulty"))
+
+    def test_compact_statistics_match_tick_model_on_tiny_fixture(self):
+        from dataclasses import asdict
+        from batch_experiments import StudyCase, collect_study_run
+        from experiment_archive import load_experiments, port_counts, write_excel
+        from openpyxl import load_workbook
+
+        case = StudyCase("matrix16", 12, 8, 0.005, disabled=(1, 3), per_input=2, interval=10, initial=(5, 5))
+        full, _ = case.build(1, compact=False)
+        full.fast_forward_to_end()
+        arch, stats, samples = collect_study_run(case, 1)
+        self.assertEqual([r.created_at_tick for r in full.all_requests[:6]], list(range(1, 7)))
+        self.assertEqual(arch.current_tick, full.current_tick)
+        self.assertEqual(arch.tick_faults.triggered, full.tick_faults.triggered)
+        self.assertEqual((arch.completed_count, arch.rejected_count), (full.completed_count, full.rejected_count))
+        self.assertEqual(sum(stats["outputs"]), full.completed_count)
+        self.assertEqual(stats["initial_count"], 3)
+        self.assertEqual(stats["vulnerable"], 80)
+        self.assertEqual(stats["survived"], 80 - 3 - len(full.tick_faults.triggered))
+        self.assertEqual(sum(layer[3] for layer in stats["layers"]), len(full.tick_faults.triggered))
+        self.assertEqual(sum(stats["blocked"]), full.rejected_count)
+        self.assertEqual([row[0] for row in samples[:-1]], list(range(0, arch.current_tick, 10)))
+        for tick, total, completed, rejected, faulty in samples:
+            snap = full.history[tick]
+            self.assertEqual((total, completed, rejected), (snap.total_generated, snap.completed_count, snap.rejected_count))
+            self.assertEqual(faulty, sum(not info["is_operational"] for info in snap.neurons_state.values()))
+        with TemporaryDirectory() as tmp, AnalyticsRecorder(Path(tmp) / "check.sqlite") as db:
+            run = db.save_study_run(case.key, 1, asdict(case), arch, stats, samples)
+            self.assertEqual(db.get_run_summary(run)["requests"], 12)
+            records = load_experiments(db.db)
+            inputs, outputs = port_counts(db.db, records[0])
+            self.assertEqual([r[1] for r in inputs], [0, 2, 0, 2, 2, 2, 2, 2])
+            self.assertEqual(sum(n for _, n in outputs), full.completed_count)
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.save_study_run(case.key, 1, asdict(case), arch, stats, samples)
+            self.assertEqual(len(db.list_runs()), 1)
+            path = Path(tmp) / "check.xlsx"
+            write_excel(path, records, db.db)
+            book = load_workbook(path)
+            self.assertEqual(book["Слои"].max_row, 13)
+            self.assertEqual(sum(row[8] for row in list(book["Слои"].values)[1:]), full.rejected_count)
+            self.assertEqual(book["Серии"].max_row, 2)
+            book.close()
+            with gui_window(db.db_path) as win:
+                panel = win.analytics_panel
+                panel.refresh()
+                layer = panel.tree.topLevelItem(0).child(0).child(0)
+                panel.tree.setCurrentItem(layer.child(0).child(0))
+                panel.axis.setCurrentIndex(panel.axis.findData("tick_probability"))
+                self.assertEqual([r["case_id"] for r in panel.chart.records], [case.key])
+                self.assertIn("Повторов 1", panel.status.text())
+                self.assertFalse(panel.chart.grab().isNull())
 
     def test_matrix16_random_faults_spare_inputs_and_outputs(self):
         arch = Matrix16Architecture()
@@ -856,6 +1249,50 @@ with gui_window(Path(sys.argv[1])) as win:
                          [(1, 3, 4), (2, 4, 4), (1, first.completed_at_tick + 14, 4)])
         self.assertEqual([r.output_neuron[0] for r in (first, second, repeated)], [11] * 3)
 
+    def test_analytics_opens_protected_study_without_mixing_live_runs(self):
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "study-20261213"
+            for protected in (False, True):
+                source = folder / "protected" if protected else folder
+                with AnalyticsRecorder(source / "full.sqlite") as recorder:
+                    for i, links in enumerate((2, 3, 4, 4), 1):
+                        widths = [8, 8, 8] if i == 4 else [4, 6, 8]
+                        recorder.db.execute(
+                            """INSERT INTO runs (run_id,created_at,finished_at,architecture,topology_json,
+                               failure_mode,failure_probability) VALUES (?,'2026','2026','pyramidal','{}','per_tick',1e-7)""",
+                            (i,))
+                        recorder.db.execute("INSERT INTO experiments(id,architecture_type,r_width,number_of_disconnected_input_streams) "
+                                            "VALUES (?,'pyramidal',?,'[]')", (i, json.dumps(widths)))
+                        recorder.db.execute("INSERT INTO run_metrics(run_id,total_generated,completed,unique_faulty_neurons,updated_at) "
+                                            "VALUES(?,1,1,3,'2026')", (i,))
+                        config = dict(factor="Базовая конфигурация" if links == 3 else "Число связей", links=links)
+                        stats = dict(inputs=[[1, 1, 0]], outputs=[1], protected_outputs=protected)
+                        recorder.db.execute("INSERT INTO study_runs VALUES(?,?,?,?,?)",
+                                            (i, str(i), 1, json.dumps(config), json.dumps(stats)))
+                    recorder.db.commit()
+            with gui_window(Path(tmp) / "simulation.sqlite") as win:
+                panel = win.analytics_panel
+                panel.refresh()
+                self.assertEqual(panel.source.count(), 3)
+                self.assertEqual([r["run_id"] for r in panel.chart.records], [3, 2, 1])
+                self.assertEqual(panel.selection[0]["links"], 4)
+                self.assertEqual(panel.selection[0]["survival_rate"], 0.5)
+                with panel._database() as db, self.assertRaises(sqlite3.OperationalError):
+                    db.execute("CREATE TABLE write_test(id INTEGER)")
+                panel.include_flat.click()
+                self.assertEqual(len(panel.selection), 4)
+                panel.include_flat.click()
+                panel.tree.setCurrentItem(panel.tree.topLevelItem(1))
+                self.assertEqual(panel.chart.axis, "links")
+                self.assertEqual({r["links"] for r in panel.chart.records}, {2, 3, 4})
+                self.assertIn("100.00%", panel.link_summary.text())
+                panel.source.setCurrentIndex(1)
+                self.assertEqual(panel.selection[-1]["vulnerable"], 14)
+                panel.source.setCurrentIndex(2)
+                self.assertFalse(panel.selection)
+                self.assertFalse(panel.btn_export.isEnabled())
+                self.assertEqual(win.analytics.db.execute("SELECT COUNT(*) FROM runs").fetchone()[0], 0)
+
     def test_archive_depth_and_fault_group_export_real_requests(self):
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
         from openpyxl import load_workbook
@@ -894,6 +1331,9 @@ with gui_window(Path(sys.argv[1])) as win:
             app.processEvents()
             self.assertFalse(panel.chart.grab().isNull())
             self.assertIn("по выходам: 1: 0", panel.details.text())
+            panel.axis.setCurrentIndex(panel.axis.findData("tick_probability"))
+            self.assertFalse(panel.chart.records)
+            self.assertTrue(panel.selection)
             path = Path(tmp) / "matrix12_faulty.xlsx"
             with patch("archive_view.QFileDialog.getSaveFileName", return_value=(str(path), "")):
                 panel.btn_export.click()
